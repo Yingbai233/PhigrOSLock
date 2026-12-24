@@ -22,6 +22,7 @@ performance.backgroundResident=false
 | `cover.enabled` / `cover.timeoutMs` | `true` / `120000` | 是否启用黑幕及等待宿主显示的超时（毫秒）。 |
 | `login.allowedUsers` / `login.defaultUser` | `*` / 空 | 允许自定义界面的账户（`*` 或逗号分隔）；默认账户，空为当前选中的 Windows 账户。 |
 | `login.avatarSource` / `login.avatarPath` | `windows` / 空 | `windows` 系统头像、`custom` 自定义图片（PNG/JPG/BMP）、`placeholder` 占位。 |
+| `login.hidePassword` | `true` | 输入密码时以 `*` 隐藏；设为 `false` 时明文显示。主程序只把经过相同清理规则掩码后的显示字符交给页面，实际密码留在输入处理闭包和宿主提交通道中。 |
 | `ui.parallax.enabled` | `true` | 鼠标视差总开关。 |
 | `ui.parallax.mapDepth` | `28` | 地图视差最大位移（逻辑像素）。 |
 | `ui.parallax.password.bg` / `.grid` / `.title` / `.side` | `12` / `30` / `24` / `40` | 密码页背景、网格、标题、两侧各层最大位移。 |
@@ -35,6 +36,7 @@ performance.backgroundResident=false
 - **自动分辨率**：按窗口实际像素计算，`?lite=1` 软件光栅时等比封顶 1920×1080；显式 `ui.resolution` 会同样用于世界画布和软件渲染。无效值回退 `auto` 并记录 `[config]`。
 - **帧率与性能**：`auto` 枚举当前主显示器非隔行模式的最高刷新率（如 1080p@240Hz → 240，不修改系统设置），普通浏览器无检测值时回退 60。宿主把上限写入 CEF `windowless_frame_rate` 和页面 `phigr_hz`；页面主动画按 `performance.fps` 控节奏，鼠标移动时 lite 全屏着色器也按目标重绘，静止才降频。`performance.fps` 是上限，软件光栅渲染不过来时实际帧率会更低，可配合较低 `ui.resolution` 或关闭视差。**本分支另行同步了密码输入/开屏绘制节奏：** 新打开动画与提交后的界面切换错峰，隐藏浏览层不会被视差/着色器抢占，加载开屏仍只在本 boot 首次成功登录显示。
 - **音频**：`audio.enabled=false` 静音全部；`audio.bgmEnabled=false` 仅停 BGM，sfx 仍按 `sfxVolume` 播放；关闭 BGM 不建 AudioContext，也不加载解码后的曲线。配置在宿主启动时合并成页面 `phigr_` 运行参数并注入 `RPCN_RUNTIME`。
+- **v38 登录与反馈同步（第 1、2、4 条）**：凭据提供程序为 Windows 11 的 Microsoft／Microsoft Entra 账户补充 CloudAP 身份打包，并在微软账户带域限定符且能映射到本地 SAM 账户时优先做本地校验，失败时回退 CloudAP；普通账户原验证路径不变。密码输入默认星号掩码，`login.hidePassword=false` 才明文显示；输入法组合、粘贴、剪切、退格和 Enter repeat 拦截均按掩码、明文两种状态处理。密码正确后，密码页、详情背景与红色遮罩使用 1 秒渐隐再显示加载开屏；错误反馈与退出动画时长不变。**未包含上游第 3 条头像加载等待调整**，本分支原有首帧与头像预热流程保留。
 - **兼容旧配置**：宿主先读根目录 `config.ini`；若不存在且以 `--ini/--config=...config.json` 指向旧文件才回退 JSON（旧键 `resolution`、`fps`、`music`、`sfx`、`backgroundResident`）。守卫也读根 INI，无 INI 时沿用旧行为。旧 `merged_ui\config.json` 保留作兼容/浏览器预览，不是新安装的首选配置。
 - **浏览器预览**：直接双击 `index.html`（`file://`）不读取任何磁盘配置，使用内置默认值；在该目录运行 `python -m http.server 8080` 打开 `http://localhost:8080/index.html?lite=1` 时只能读取同目录旧 `config.json`，不会读取安装根目录 INI。调试新选项可由宿主日志查看注入的 `phigr_` 参数，或访问带这些参数的本地 URL。
 

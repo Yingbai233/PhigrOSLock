@@ -2,15 +2,15 @@
 
 **基于 Phigros 视觉风格的 Windows 自定义登录界面**
 
-**v37c 优化版 · 社区维护分支**
+**v38a 优化版 · 社区维护分支**
 
 - 原始项目：[SeaSinvo/PhigrOSLock](https://github.com/SeaSinvo/PhigrOSLock)
 - 原作者：SeaSinvo
 - 本修改版维护者：Yingbai233
-- 上游基线：v37b
+- 上游基线：v38
 - 发布页：[GitHub Releases](https://github.com/Yingbai233/PhigrOSLock/releases)
 
-> **版本与署名说明：** 本仓库是 Yingbai233 基于 SeaSinvo 的 PhigrOSLock 所作的独立社区修改版，不是上游作者的官方发布，也不代表上游作者对本修改版的认可、授权或背书。修改版保留上游的 MIT 许可证、版权声明及第三方资源声明，并在此基础上补充功能、性能优化与文档。本优化分支基于上游 v37b，与上游分别维护。
+> **版本与署名说明：** 本仓库是 Yingbai233 基于 SeaSinvo 的 PhigrOSLock 所作的独立社区修改版，不是上游作者的官方发布，也不代表上游作者对本修改版的认可、授权或背书。修改版保留上游的 MIT 许可证、版权声明及第三方资源声明，并在此基础上补充功能、性能优化与文档。本优化分支基于上游 v38，与上游分别维护。
 
 PhigrOSLock 是一个非官方粉丝项目，以 Phigros 第九章视觉风格为设计基础，将界面复原为可交互的 HTML 页面，并通过 Windows 凭据提供程序与 CEF 全屏宿主在 Windows 10 上呈现自定义登录画面。
 
@@ -22,9 +22,10 @@ PhigrOSLock 是一个非官方粉丝项目，以 Phigros 第九章视觉风格�
 
 ## 本版概述
 
-本发布为 **v37c 优化版**，在上游 v37b 的基础上主要包含以下修改：
+本发布为 **v38a 优化版**，在上游 v38 的基础上主要包含以下修改：
 
 - 同步上游登录可靠性修复：长按按键只计一次、每次按 Enter 均可提交、密码交给 Windows 原生验证；保留本分支的隐藏预热，并新增密码页错峰节拍、隐藏时不抢渲染等性能选项。
+- 同步上游 v38 的登录改进（不包含上游第 3 条头像加载等待调整）：补充 Windows 11 微软／Microsoft Entra 账户的 CloudAP 身份打包，并为带域限定符的微软账户提供本地 SAM 校验及 CloudAP 回退路径；密码输入默认以 `*` 隐藏，可通过配置改回明文；密码正确后，密码页、详情背景与红色遮罩以 1 秒渐隐进入开屏。普通本地账户继续使用 Windows 验证，所有验证结果仍由 Windows 凭据流程决定。
 - 新增统一中文 `config.ini`（沿用上游的扁平点号键格式），可配置界面、账户、头像、遮罩、视差、音频与性能；安装器首次安装复制模板，升级不覆盖已有设置。旧安装的 `merged_ui\config.json` 仍可回退读取。
 - 优化首次开机、锁屏显示、密码校验、首次打开动画、桌面渐隐与加载开屏的响应和绘制效率；加载开屏仅在本次系统启动后的首次成功登录时显示，并在隐藏预热阶段提前准备开屏位图、字体与合成层，正式显示时按 60Hz 节拍更新，遇到系统长停顿不会一次跳过整段动画。
 - 合并后台服务并延迟释放世界画布位图，减少 CEF 辅助进程与内存占用；提供头像缓存、BGM 预解码、隐藏预热与快速回退路径。
@@ -220,6 +221,7 @@ performance.backgroundResident=false
 | `login.defaultUser` | 空 | 默认账户；留空使用当前选中的 Windows 账户。 |
 | `login.avatarSource` | `windows` | `windows` 系统头像、`custom` 自定义图片、`placeholder` 占位头像。 |
 | `login.avatarPath` | 空 | `login.avatarSource=custom` 时的图片路径（PNG/JPG/BMP）。 |
+| `login.hidePassword` | `true` | 密码输入是否以 `*` 隐藏；设为 `false` 时显示明文。两种方式都保留按键清理、粘贴、组合输入与提交拦截。 |
 | `ui.parallax.enabled` | `true` | 是否启用鼠标视差；关闭后不更新视差位移。 |
 | `ui.parallax.mapDepth` | `28` | 地图视差最大位移。 |
 | `ui.parallax.password.bg` | `12` | 密码页背景、`grid` 网格、`title` 标题、`side` 两侧各层最大位移。 |

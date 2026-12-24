@@ -1,9 +1,9 @@
-PhigrOSLock 自定义登录界面 v37c 优化版（便携安装包）
+PhigrOSLock 自定义登录界面 v38a 优化版（便携安装包）
 原始项目：SeaSinvo/PhigrOSLock（https://github.com/SeaSinvo/PhigrOSLock）
 原作者：SeaSinvo
-本安装包由 Yingbai233 基于上游 v37b 修改并维护，属于独立社区版本，不代表上游作者发布或认可。
+本安装包由 Yingbai233 基于上游 v38 修改并维护，属于独立社区版本，不代表上游作者发布或认可。
 修改版沿用上游 MIT 许可证及第三方资源声明，详见发布包附带的 README.md 与 THIRD_PARTY_NOTICES.md。
-本包同步上游 v37b 登录密码可靠性修复，新增统一中文 config.ini 配置，并包含开机、绘制、桌面渐显与性能优化。
+本包同步上游 v38 的登录修复与体验改进（第 1、2、4 条），新增统一中文 config.ini 配置，并包含本分支的开机、绘制、桌面渐显与性能优化。
 ================================================
 
 解压后的文件：
@@ -30,6 +30,7 @@ PhigrOSLock 自定义登录界面 v37c 优化版（便携安装包）
     audio.sfxVolume=1.0
     ui.parallax.enabled=true
     login.avatarSource=windows
+    login.hidePassword=true
   完整键名、默认值与说明见安装目录 README.md 或项目根目录的 README.md。
 
   常用性能选项：
@@ -45,7 +46,9 @@ PhigrOSLock 自定义登录界面 v37c 优化版（便携安装包）
   若修改损坏或值超出范围，会回退默认值并写入配置警告。
 
 登录与性能：
-  密码就是原来的 Windows 账户密码，登录验证由 Windows 完成。长按按键不会重复提交，松开后重新按 Enter 可再次提交。
+  密码就是原来的 Windows 账户密码，登录验证由 Windows 完成。输入默认显示为星号，可在 config.ini 设 login.hidePassword=false 改为明文。长按按键不会重复提交，松开后重新按 Enter 可再次提交。
+  同步上游 v38 的微软账户登录兼容修复：Windows 11 的 Microsoft／Microsoft Entra 账户使用 CloudAP 身份打包，并在可映射时尝试本地 SAM 校验后回退 CloudAP；普通账户验证路径不变。
+  密码正确后，密码页、详情背景与红色遮罩以 1 秒渐隐进入加载开屏；未同步上游第 3 条头像加载等待调整。
   首次开机成功登录会显示加载开屏；同一启动周期后续锁屏解锁不再重复显示。桌面渐隐、密码页与开屏均保留原视觉。
   如出现异常，可查看 C:\ProgramData\PhigrOSCP\cefhost.log、guard.log 与 cp.log。
 

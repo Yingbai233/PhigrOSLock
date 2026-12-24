@@ -30,6 +30,7 @@ struct PhigrConfig
     std::wstring defaultUser;                // 空 = 当前登录用户
     std::wstring avatarSource = L"windows";  // windows | custom | placeholder
     std::wstring avatarPath;
+    bool hidePassword = true;                // 密码输入时是否以 * 隐藏，false = 明文
 
     // 视差
     bool parallaxEnabled = true;
@@ -177,6 +178,7 @@ struct PhigrConfig
             c.avatarSource = v;
         }
         c.avatarPath = get(L"login.avatarpath", L"");
+        c.hidePassword = ParseBool(get(L"login.hidepassword", L"true"), true);
 
         c.parallaxEnabled = ParseBool(get(L"ui.parallax.enabled", L"true"), true);
         c.mapDepth = Clamp(ParseInt(get(L"ui.parallax.mapdepth", L"28"), 28), 0, 300);

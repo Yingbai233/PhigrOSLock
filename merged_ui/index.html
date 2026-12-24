@@ -582,7 +582,8 @@ if (/[?&]phigr_direct=1/.test(location.search)){
                 pBg: iq('phigr_pbg', '12') | 0, pGrid: iq('phigr_pgrid', '30') | 0,
                 pTitle: iq('phigr_ptitle', '24') | 0, pSide: iq('phigr_pside', '40') | 0,
                 bgmVolume: parseFloat(iq('phigr_bgmvol', '0.55')), sfxVolume: parseFloat(iq('phigr_sfxvol', '1')),
-                lowpassHz: iq('phigr_lp', '520') | 0
+                lowpassHz: iq('phigr_lp', '520') | 0,
+                hidePassword: iq('phigr_hidepw', '1') === '1'
             };
             source = 'config.ini';
         }
@@ -662,7 +663,8 @@ if (/[?&]phigr_direct=1/.test(location.search)){
             pBg: numIn(raw.pBg, 0, 300, 12), pGrid: numIn(raw.pGrid, 0, 300, 30),
             pTitle: numIn(raw.pTitle, 0, 300, 24), pSide: numIn(raw.pSide, 0, 300, 40),
             bgmVolume: numIn(raw.bgmVolume, 0, 1, 0.55), sfxVolume: numIn(raw.sfxVolume, 0, 1, 1),
-            lowpassHz: numIn(raw.lowpassHz, 50, 20000, 520)
+            lowpassHz: numIn(raw.lowpassHz, 50, 20000, 520),
+            hidePassword: boolOf(raw.hidePassword, true)
         };
     })();
     window.RPCN_RUNTIME = RPCN_CFG;
@@ -2196,6 +2198,41 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
     var pwOpen = false;
     var rpcWarmTimer = null, rpcWarmPending = false;
     var PW_ONLY = /[?&]pw=1/.test(location.search);  /* 锁屏直入密码页模式（无主界面） */
+    /* ===== 密码输入掩码（login.hidePassword，默认 true = 输入时用 * 隐藏；false = 明文） =====
+       输入框是 type=text；显示用 * 由 JS 控制，真实密码保存在 pwSecret。
+       关闭掩码时直接使用输入框原生明文内容。 */
+    var HIDE_PW = (window.RPCN_RUNTIME ? window.RPCN_RUNTIME.hidePassword !== false : true);
+    var pwSecret = '';
+    function passAsciiOnly(v){ return String(v == null ? '' : v).replace(/[^\x20-\x7E]/g, ''); }
+    function pwRenderStars(){
+        if (HIDE_PW) els.passInput.value = new Array(pwSecret.length + 1).join('*');
+    }
+    function pwSetValue(v){
+        pwSecret = passAsciiOnly(v);
+        if (HIDE_PW) pwRenderStars();
+        else els.passInput.value = pwSecret;
+    }
+    function pwGetValue(){
+        return HIDE_PW ? pwSecret : passAsciiOnly(els.passInput.value);
+    }
+    function pwSetCaret(pos){
+        try { els.passInput.setSelectionRange(pos, pos); } catch(_){}
+    }
+    function pwSelection(){
+        var s = els.passInput.selectionStart, e = els.passInput.selectionEnd;
+        if (s == null || e == null){ s = e = pwSecret.length; }
+        if (s > pwSecret.length) s = pwSecret.length;
+        if (e > pwSecret.length) e = pwSecret.length;
+        if (e < s){ var t = s; s = e; e = t; }
+        return [s, e];
+    }
+    function pwReplaceRange(start, end, text){
+        start = Math.max(0, Math.min(start, pwSecret.length));
+        end = Math.max(start, Math.min(end, pwSecret.length));
+        pwSecret = pwSecret.slice(0, start) + text + pwSecret.slice(end);
+        pwRenderStars();
+        pwSetCaret(start + text.length);
+    }
     function openPanel(silent){
         if ((!OPEN || !DETAILS) && window.RPCN_loadPasswordAnimations){
             // 极快点击时动画数据可能还在读取：读完再按原动画打开，不省略、不修改任何一帧效果。
@@ -2216,7 +2253,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         openFrozen = null;
         els.root.classList.add('open');
         els.root.style.transition = 'none';
-        els.passInput.value = '';
+        pwSetValue('');
 
         /* Open(): 输入密码音效；循环 BGM 由背景层持有，这里只对其加低频滤波 */
         if (!silent){
@@ -2240,18 +2277,19 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         startDetailsAnim();
     }
 
-    function closePanel(){
+    function closePanel(fadeSec){
+        var dur = (typeof fadeSec === 'number' && fadeSec >= 0) ? fadeSec : 0.25;
         clearCloseTimers();
         cancelOpenAnim();
         cancelDetailsAnim();
         openFrozen = null;
         resetWrongVisual();
-        els.detailsBg.style.transition = 'opacity 0.25s linear';
+        els.detailsBg.style.transition = 'opacity ' + dur + 's linear';
         els.detailsBg.style.opacity = '0';
         var roClose = document.getElementById('redOverlay');
-        if (roClose){ roClose.style.transition = 'opacity 0.25s linear'; roClose.style.opacity = '0'; }
+        if (roClose){ roClose.style.transition = 'opacity ' + dur + 's linear'; roClose.style.opacity = '0'; }
         els.root.classList.remove('open');
-        els.root.style.transition = 'opacity 0.25s linear'; // CloseFadeSeconds = 0.25
+        els.root.style.transition = 'opacity ' + dur + 's linear'; // 返回/关闭 0.25s；密码正确与黑幕同步 1s
         els.root.style.opacity = '0';
         els.passInput.blur();
         pwOpen = false;
@@ -2274,7 +2312,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         clearCloseTimers(); clearWrongTimers(); cancelWrongAnim();
         playSfx(audio.correct);
         closeTimers.push(setTimeout(function(){
-            closePanel();
+            closePanel(1);
             if (window.RPCN_Background && window.RPCN_Background.accept) window.RPCN_Background.accept();
         }, 300));
     }
@@ -2384,7 +2422,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
     }
     function startWrongEffects(startAt){
         /* b__4：清空输入、替换占位符、redBG+optics 开始、2s 后恢复占位符 */
-        els.passInput.value = '';
+        pwSetValue('');
         els.passInput.placeholder = PLACEHOLDER_WRONG;
         try { els.passInput.focus({ preventScroll:true }); } catch(err){}
         wrongAnimStart = startAt;
@@ -2409,7 +2447,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
     }
 
     function submit(){
-        var val = els.passInput.value;
+        var val = pwGetValue();
         /* 锁屏宿主（phigr_ui.exe）：密码交给 Credential Provider 做真实 Windows 校验，结果由 __phigrVerdict 回来 */
         if (window.PhigrHost && window.PhigrHost.submit){
             console.log('[Event] submit');
@@ -2421,7 +2459,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             clearCloseTimers();
             playSfx(audio.correct);
             closeTimers.push(setTimeout(function(){
-                closePanel();
+                closePanel(1);
                 if (window.RPCN_Background && window.RPCN_Background.accept) window.RPCN_Background.accept();
             }, 300));
         } else {
@@ -2434,20 +2472,58 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         submit();
     });
     /* 密码输入强制英文/ASCII：禁止 IME 组字，过滤掉任何非 ASCII 字符（中文/全角/emoji） */
-    function passAsciiOnly(v){ return String(v == null ? '' : v).replace(/[^\x20-\x7E]/g, ''); }
     els.passInput.addEventListener('compositionstart', function(e){
         e.preventDefault();
         try { els.passInput.blur(); els.passInput.focus({ preventScroll:true }); } catch(err){ try { els.passInput.focus(); } catch(_){} }
     });
     els.passInput.addEventListener('compositionupdate', function(e){ e.preventDefault(); });
     els.passInput.addEventListener('compositionend', function(){
+        if (HIDE_PW){ pwRenderStars(); return; }
         var v = passAsciiOnly(els.passInput.value);
         if (v !== els.passInput.value) els.passInput.value = v;
+        pwSecret = v;
     });
     els.passInput.addEventListener('beforeinput', function(e){
-        if (e.inputType && e.inputType.indexOf('Composition') >= 0) e.preventDefault();
+        var it = e.inputType || '';
+        if (it.indexOf('Composition') >= 0){ e.preventDefault(); return; }
+        if (!HIDE_PW) return;   /* 关闭掩码时走原生明文输入 */
+        if (it === 'insertText' || it === 'insertReplacementText'){
+            if (e.data == null) return;
+            e.preventDefault();
+            var sel = pwSelection();
+            pwReplaceRange(sel[0], sel[1], passAsciiOnly(e.data));
+            return;
+        }
+        if (it.indexOf('delete') === 0){
+            e.preventDefault();
+            var sel2 = pwSelection();
+            if (sel2[0] !== sel2[1]){ pwReplaceRange(sel2[0], sel2[1], ''); return; }
+            if (it.indexOf('Backward') >= 0 || it === 'deleteByCut'){
+                if (sel2[0] > 0) pwReplaceRange(sel2[0] - 1, sel2[0], '');
+            } else {
+                if (sel2[0] < pwSecret.length) pwReplaceRange(sel2[0], sel2[0] + 1, '');
+            }
+            return;
+        }
+        if (it === 'insertFromPaste' || it === 'insertLineBreak' || it === 'insertParagraph') { e.preventDefault(); return; }
+    });
+    els.passInput.addEventListener('paste', function(e){
+        if (!HIDE_PW) return;
+        e.preventDefault();
+        var cd = e.clipboardData || window.clipboardData;
+        var txt = passAsciiOnly(cd ? cd.getData('text') : '');
+        if (!txt) return;
+        var sel = pwSelection();
+        pwReplaceRange(sel[0], sel[1], txt);
+    });
+    els.passInput.addEventListener('cut', function(e){
+        if (!HIDE_PW) return;
+        e.preventDefault();
+        var sel = pwSelection();
+        if (sel[0] !== sel[1]) pwReplaceRange(sel[0], sel[1], '');
     });
     els.passInput.addEventListener('input', function(){
+        if (HIDE_PW){ pwRenderStars(); return; }   /* 兜底：任何原生改动都不允许明文露出 */
         var v = passAsciiOnly(els.passInput.value);
         if (v !== els.passInput.value){
             var p = els.passInput.selectionStart || v.length;
@@ -2455,6 +2531,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             p = Math.min(p, v.length);
             try { els.passInput.setSelectionRange(p, p); } catch(_){}
         }
+        pwSecret = v;
     });
     els.passInput.addEventListener('keydown', function(e){
         if (e.isComposing || e.keyCode === 229) return;   // 输入法组字期间不提交
@@ -2476,7 +2553,13 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             if (!/^[\x20-\x7E]$/.test(e.key)) return;   // 非 ASCII（含中文/输入法组字键）不进密码框
             e.preventDefault();
             try { els.passInput.focus({ preventScroll:true }); } catch(err){ els.passInput.focus(); }
-            els.passInput.value += e.key;
+            if (HIDE_PW){
+                pwReplaceRange(pwSecret.length, pwSecret.length, e.key);
+            } else {
+                els.passInput.value = passAsciiOnly(els.passInput.value + e.key);
+                pwSecret = els.passInput.value;
+                pwSetCaret(els.passInput.value.length);
+            }
         }
     }, true);
 

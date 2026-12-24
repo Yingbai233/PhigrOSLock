@@ -1207,13 +1207,15 @@ static void LoadHostConfig(const std::wstring& path)
                 + L"&phigr_bgm=" + std::wstring(c.bgmEnabled ? L"1" : L"0")
                 + L"&phigr_bgmvol=" + bgv + L"&phigr_sfxvol=" + sfv
                 + L"&phigr_lp=" + std::to_wstring(c.passwordLowpassHz)
+                + L"&phigr_hidepw=" + std::wstring(c.hidePassword ? L"1" : L"0")
                 + L"&phigr_par=" + std::wstring(c.parallaxEnabled ? L"1" : L"0")
                 + L"&phigr_mapdepth=" + std::to_wstring(c.mapDepth)
                 + L"&phigr_pbg=" + std::to_wstring(c.pBg) + L"&phigr_pgrid=" + std::to_wstring(c.pGrid)
                 + L"&phigr_ptitle=" + std::to_wstring(c.pTitle) + L"&phigr_pside=" + std::to_wstring(c.pSide);
-            Log(L"config: loaded INI %s -> fps=%d (%s), resolution=%s, openMode=%s, audio=%s/%s, lowpass=%dHz, logLevel=%s",
+            Log(L"config: loaded INI %s -> fps=%d (%s), resolution=%s, openMode=%s, audio=%s/%s, lowpass=%dHz, hidePassword=%s, logLevel=%s",
                 path.c_str(), g_fps, c.fpsAuto ? L"auto" : L"explicit", c.resolution.c_str(), c.openMode.c_str(),
-                c.audioEnabled ? L"on" : L"off", c.bgmEnabled ? L"on" : L"off", c.passwordLowpassHz, c.logLevel.c_str());
+                c.audioEnabled ? L"on" : L"off", c.bgmEnabled ? L"on" : L"off", c.passwordLowpassHz,
+                c.hidePassword ? L"masked" : L"plain", c.logLevel.c_str());
             return;
         }
     }
