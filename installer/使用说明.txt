@@ -1,4 +1,4 @@
-PhigrOSLock 自定义登录界面 v37b R2 优化版（便携安装包）
+PhigrOSLock 自定义登录界面 v37c 优化版（便携安装包）
 原始项目：SeaSinvo/PhigrOSLock（https://github.com/SeaSinvo/PhigrOSLock）
 原作者：SeaSinvo
 本安装包由 Yingbai233 基于上游 v37b 修改并维护，属于独立社区版本，不代表上游作者发布或认可。
