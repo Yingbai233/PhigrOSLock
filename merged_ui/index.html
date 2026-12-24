@@ -566,8 +566,28 @@ if (/[?&]phigr_direct=1/.test(location.search)){
     })();
     var RPCN_CFG = (function(){
         var raw = null, source = 'defaults';
+        if (/[?&]phigr_ini=1(?:&|$)/.test(location.search)){
+            // 锁屏宿主读取安装根 config.ini，并只把校验后的运行参数放入 URL；INI 是宿主模式的主配置。
+            function iq(name, def){
+                var m = new RegExp('[?&]' + name + '=([^&#]*)').exec(location.search);
+                if (!m) return def;
+                try { return decodeURIComponent(m[1].replace(/\+/g, ' ')); } catch(e){ return def; }
+            }
+            var ia = iq('phigr_audio', '1') === '1';
+            raw = {
+                resolution: iq('phigr_res', 'auto'), fps: iq('phigr_fps', 'auto'),
+                music: ia && iq('phigr_bgm', '1') === '1', sfx: ia && iq('phigr_sfxvol', '1') !== '0',
+                openMode: iq('phigr_open', 'map'), warmMode: iq('phigr_warm', '0') === '1',
+                parallaxEnabled: iq('phigr_par', '1') === '1', mapDepth: iq('phigr_mapdepth', '28') | 0,
+                pBg: iq('phigr_pbg', '12') | 0, pGrid: iq('phigr_pgrid', '30') | 0,
+                pTitle: iq('phigr_ptitle', '24') | 0, pSide: iq('phigr_pside', '40') | 0,
+                bgmVolume: parseFloat(iq('phigr_bgmvol', '0.55')), sfxVolume: parseFloat(iq('phigr_sfxvol', '1')),
+                lowpassHz: iq('phigr_lp', '520') | 0
+            };
+            source = 'config.ini';
+        }
         var m = /[?&]phigr_cfg=([^&#]*)/.exec(location.search);
-        if (m){
+        if (!raw && m){
             try { raw = JSON.parse(decodeURIComponent(m[1])); source = 'host'; }
             catch(e){ console.warn('[config] URL 中的 phigr_cfg 无法解析，改用默认配置: ' + (e && e.message)); }
         }
@@ -627,6 +647,7 @@ if (/[?&]phigr_direct=1/.test(location.search)){
         }
         var fpsClamped = Math.max(1, Math.min(RPCN_MAX_FPS, fps));
         if (fpsClamped !== fps) console.warn('[config] fps 超出 1~' + RPCN_MAX_FPS + '，已限制为 ' + fpsClamped + '（原值 ' + rawFps + '）');
+        function numIn(v, lo, hi, def){ v = Number(v); return isFinite(v) ? Math.max(lo, Math.min(hi, v)) : def; }
         return {
             resolution: res,                       // null = 自动识别
             resolutionLabel: res ? (res.width + 'x' + res.height) : 'auto',
@@ -635,7 +656,13 @@ if (/[?&]phigr_direct=1/.test(location.search)){
             hostHz: RPCN_HOST_HZ,                  // 宿主检测值；浏览器预览为 0
             music: boolOf(raw.music, RPCN_DEFAULT_CONFIG.music),
             sfx: boolOf(raw.sfx, RPCN_DEFAULT_CONFIG.sfx),
-            source: source
+            source: source,
+            openMode: raw.openMode === 'password' ? 'password' : 'map', warmMode: !!raw.warmMode,
+            parallaxEnabled: boolOf(raw.parallaxEnabled, true), mapDepth: numIn(raw.mapDepth, 0, 300, 28),
+            pBg: numIn(raw.pBg, 0, 300, 12), pGrid: numIn(raw.pGrid, 0, 300, 30),
+            pTitle: numIn(raw.pTitle, 0, 300, 24), pSide: numIn(raw.pSide, 0, 300, 40),
+            bgmVolume: numIn(raw.bgmVolume, 0, 1, 0.55), sfxVolume: numIn(raw.sfxVolume, 0, 1, 1),
+            lowpassHz: numIn(raw.lowpassHz, 50, 20000, 520)
         };
     })();
     window.RPCN_RUNTIME = RPCN_CFG;
@@ -1649,6 +1676,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         /* 宿主模式把音效播放结果写到 console（宿主日志里是 [console] [sfx] ...），用来确认声音组件是否真的在出声 */
         var tag = kind || (a === audio.wrong ? 'wrong' : a === audio.correct ? 'correct' : a === audio.exit ? 'exit' : a === audio.open ? 'open' : 'sfx');
         try {
+            a.volume = RUNTIME.sfxVolume;
             a.currentTime = 0;
             var p = a.play();
             if (p && p.then){
@@ -2254,7 +2282,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
 
     /* 后台预热：在隐藏窗口里完整预演一次打开动画，让 Blink/Skia 建好遮罩、图层和字体栅格。
        不发声、不碰BGM滤波；结束后立刻复位。用户此时按锁屏可由宿主取消并正常打开。 */
-    function warmupCancel(){
+    function warmupCancel(keepConfiguredOpen){
         rpcWarmPending = false;
         if (rpcWarmTimer){ clearTimeout(rpcWarmTimer); rpcWarmTimer = null; }
         if (!pwOpen) return;
@@ -2271,6 +2299,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         els.passInput.blur();
         pwOpen = false;
         els.stage.classList.remove('pw-open');
+        if (keepConfiguredOpen === true && window.RPCN_RUNTIME && window.RPCN_RUNTIME.openMode === 'password') openPanel(true);
     }
     function warmupStart(){
         if (pwOpen || rpcWarmTimer || rpcWarmPending) return;
@@ -2286,7 +2315,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         openPanel(true);
         if (!pwOpen) return;
         rpcWarmTimer = setTimeout(function(){
-            warmupCancel();
+            warmupCancel(true);
             console.log('PHIGR_INTERNAL warmup-done');
         }, 2600);
     }
@@ -2368,14 +2397,10 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         wrongTimers.push(setTimeout(function(){ startWrongEffects(startAt); }, WRONG_DELAY * 1000));
     }
 
-    var lastSubmitAt = 0;
     function submit(){
         var val = els.passInput.value;
         /* 锁屏宿主（phigr_ui.exe）：密码交给 Credential Provider 做真实 Windows 校验，结果由 __phigrVerdict 回来 */
         if (window.PhigrHost && window.PhigrHost.submit){
-            var nowMs = (window.performance && performance.now) ? performance.now() : Date.now();
-            if (nowMs - lastSubmitAt < 400) return;   /* 防连按 Enter / 双击造成的重复提交 */
-            lastSubmitAt = nowMs;
             console.log('[Event] submit');
             window.PhigrHost.submit(val);
             return;
@@ -2423,6 +2448,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
     els.passInput.addEventListener('keydown', function(e){
         if (e.isComposing || e.keyCode === 229) return;   // 输入法组字期间不提交
         if (e.key === 'Enter'){
+            if (e.repeat){ e.preventDefault(); return; }   // 长按只触发一次，独立按键仍允许重新提交
             e.preventDefault();
             submit();
         }
@@ -2432,6 +2458,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
     document.addEventListener('keydown', function(e){
         if (!pwOpen) return;
         if (e.isComposing || e.keyCode === 229) return;
+        if (e.repeat){ if (e.key === 'Enter') e.preventDefault(); return; }
         if (e.target === els.passInput) return;
         if (e.key === 'Enter'){ e.preventDefault(); submit(); return; }
         if (e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey){
@@ -2674,11 +2701,14 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
        红色覆盖（redOverlay / redbg / detailsBlur）不参与分层，保持静止。
        用 CSS 独立 translate 属性叠加，不覆盖原有的 transform（scale 等）。 */
     (function(){
-        var layers = [
-            { depth: 38,  els: ['detailsTri', 'detailsGrid', 'bgUnderGrid'] },
-            { depth: 92,  els: ['titleWrap'] },
-            { depth: 110, els: ['sideL', 'sideR', 'inputRow'] }
-        ];
+        var PC = window.RPCN_RUNTIME || {};
+        var layers = [];
+        if (PC.parallaxEnabled !== false){
+            if (PC.pGrid > 0) layers.push({ depth: PC.pGrid, els: ['detailsTri', 'detailsGrid'] });
+            if (PC.pBg > 0) layers.push({ depth: PC.pBg, els: ['bgUnderGrid'] });
+            if (PC.pTitle > 0) layers.push({ depth: PC.pTitle, els: ['titleWrap'] });
+            if (PC.pSide > 0) layers.push({ depth: PC.pSide, els: ['sideL', 'sideR', 'inputRow'] });
+        }
         layers.forEach(function(L){
             L.nodes = L.els.map(function(id){ return document.getElementById(id); }).filter(Boolean);
             L.cur = { x: 0, y: 0 };
@@ -2700,7 +2730,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             if (window.RPCN_SUSPEND_BG) return;
             requestAnimationFrame(tick);
             // 视差层跟随配置帧率（吸收 rAF 抖动），减少无谓的层重绘
-            if (lastLite && now - lastLite < parMs * 0.75) return;
+            if (!layers.length || (lastLite && now - lastLite < parMs * 0.75)) return;
             lastLite = now;
             var dt = last ? Math.min(litePar ? 0.1 : 0.05, (now - last) / 1000) : 0;
             last = now;
@@ -2740,7 +2770,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             if (!AC) return;
             ctx = new AC();
             lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 20000; lp.Q.value = 0.7071;
-            gain = ctx.createGain(); gain.gain.value = 0.55;
+            gain = ctx.createGain(); gain.gain.value = RUNTIME.bgmVolume;
             lp.connect(gain); gain.connect(ctx.destination);
         }
         function playBuf(){
@@ -2776,7 +2806,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         }
         function setLowpass(on){
             ensureCtx(); if (!ctx || !lp) return;
-            var t = ctx.currentTime, f = on ? 520 : 20000;
+            var t = ctx.currentTime, f = on ? RUNTIME.lowpassHz : 20000;
             try {
                 lp.frequency.cancelScheduledValues(t);
                 lp.frequency.setValueAtTime(lp.frequency.value, t);
@@ -2799,8 +2829,8 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             try {
                 gain.gain.cancelScheduledValues(t);
                 gain.gain.setValueAtTime(gain.gain.value, t);
-                gain.gain.linearRampToValueAtTime(0.55, t + 0.4);
-            } catch(e){ gain.gain.value = 0.55; }
+                gain.gain.linearRampToValueAtTime(RUNTIME.bgmVolume, t + 0.4);
+            } catch(e){ gain.gain.value = RUNTIME.bgmVolume; }
         }
         window.RPCN_Audio = { start: start, setLowpass: setLowpass, fadeOut: fadeOut, restore: restore };
         function loadBgm(){
@@ -2821,6 +2851,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         window.addEventListener('pointerdown', unlock, true);
         window.addEventListener('keydown', unlock, true);
     })();
+    if (RUNTIME.openMode === 'password' && !RUNTIME.warmMode && !/[?&]pw=1/.test(location.search)) openPanel();
 })();
 </script>
 

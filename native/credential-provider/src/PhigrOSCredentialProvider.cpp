@@ -38,6 +38,7 @@
 #include <cstdarg>
 #include <ctime>
 #include <cstdlib>
+#include "../../common/phigr_config.h"
 
 static HINSTANCE g_hInst = nullptr;
 
@@ -61,6 +62,14 @@ static std::wstring GetInstallRootPath()
         root = (pos == std::wstring::npos) ? dir : dir.substr(0, pos);   // <root>
     }
     return root;
+}
+
+static std::wstring ReadDefaultUserName();
+
+static PhigrConfig RuntimeConfig()
+{
+    std::wstring path = GetInstallRootPath() + L"\\config.ini";
+    return PhigrConfig::Load(path.c_str());
 }
 
 // 把任意本地路径转成 file:/// URL（UTF-8 + 百分号编码空格/中文等），保证解压到任意目录都能加载页面
@@ -112,6 +121,12 @@ static void BridgeWriteLine(const std::wstring& line);
 static DWORD WINAPI VerdictSendThread(LPVOID p);
 static std::wstring ReadDefaultUserName();   // 定义在后面；LaunchProbe 要把它作为 --user= 传给宿主读账户头像
 static std::wstring g_userName;              // SetUserArray 选中的登录用户名（定义提前，LaunchProbe 要用）
+
+static std::wstring EffectiveUser(const PhigrConfig& cfg)
+{
+    if (!cfg.defaultUser.empty()) return cfg.defaultUser;
+    return g_userName.empty() ? ReadDefaultUserName() : g_userName;
+}
 static volatile LONG g_lastAcceptTick = 0;   // 上次成功 accept 的时刻（GetTickCount）
 static volatile LONG g_retryCount = 0;       // 宿主异常退出后的重拉次数（收到 host-ready 清零）
 static volatile LONG g_verifyBusy = 0;       // 预校验/提交占用标记：0=空闲；非0=占用时刻（GetTickCount），8s 超时
@@ -387,18 +402,28 @@ static void LaunchProbe()
         LogCp(L"LaunchProbe: disabled (no probe.on)");
         return;
     }
+    PhigrConfig cfg = RuntimeConfig();
+    std::wstring effUser = EffectiveUser(cfg);
+    if (!cfg.uiEnabled || !PhigrConfig::UserAllowed(cfg, effUser))
+    {
+        LogCp(L"LaunchProbe: disabled by config.ini (ui.enabled/login.allowedUsers) user=%s", effUser.c_str());
+        return;
+    }
     // v36c：进入真正的解锁/登录 UI 阶段才启动黑幕（进程内 + 通知外部守卫）；
-    // 不再在 DllMain 无条件显示，避免 Ctrl+Alt+Del 安全选项界面/其它 Winlogon 桌面被盖黑。
-    StartInProcCoverIfLogonUI(g_hInst);
-    LaunchCover();       // 先盖黑幕（若进程内黑幕不可用则用外部 phigr_cover.exe）
-    UnlockCoverSignal(true);
+    // 配置关闭覆盖层时让原生登录界面正常工作。
+    if (cfg.coverEnabled)
+    {
+        StartInProcCoverIfLogonUI(g_hInst);
+        LaunchCover();
+        UnlockCoverSignal(true);
+    }
 
     // v38：优先接管守卫在开机/上次解锁后已经预热好的隐藏宿主。它已加载 CEF、资源、头像并画好首帧，
     // 只需恢复渲染并确认账户头像，不再走 CreateProcess + 冷启动这条慢路径。
     for (int i = 0; i < 40 && !InterlockedCompareExchange(&g_warmHostReady, 0, 0); ++i) Sleep(5);
     if (InterlockedCompareExchange(&g_warmHostReady, 0, 0) && ProbeAlive())
     {
-        std::wstring uname = g_userName.empty() ? ReadDefaultUserName() : g_userName;
+        std::wstring uname = effUser;
         InterlockedExchange(&g_warmHostReady, 0);
         BridgeWriteLine(L"WARM_SHOW\t" + uname);
         LogCp(L"LaunchProbe: CLAIM preloaded warm host pid=%lu user=%s (no CreateProcess, no cold CEF load)", g_dwProbePid, uname.c_str());
@@ -419,12 +444,14 @@ static void LaunchProbe()
         // CEF 离屏宿主（OSR + GDI 贴屏）：在 Winlogon 安全桌面承载 SaturnOS 登录界面
         exe = cef;
         cmd = L"\"" + exe + L"\" --sec=0 --url=" + LocalPathToFileUrl(root + L"\\merged_ui\\index.html") + L"?lite=1 --udf=C:\\ProgramData\\PhigrOSCP\\cef_udf5";
-        // 页面运行配置（分辨率 / 帧率 / 音乐与音效开关）：宿主读它设置 OSR 帧率并把原始 JSON 经 URL 交给页面
-        cmd += L" --config=\"" + root + L"\\merged_ui\\config.json\"";
+        // 首选安装根 config.ini；旧安装没有 INI 时继续读 config.json。
+        std::wstring iniPath = root + L"\\config.ini";
+        cmd += GetFileAttributesW(iniPath.c_str()) != INVALID_FILE_ATTRIBUTES
+            ? (L" --ini=\"" + iniPath + L"\"") : (L" --config=\"" + root + L"\\merged_ui\\config.json\"");
         {
             // 把登录用户名传给宿主：宿主（SYSTEM）据此读取该用户的 Windows 账户头像显示到页面中央六边形。
             // 本机 Winlogon\DefaultUserName 可能没配（单账户磁贴登录）→ 优先用 SetUserArray 选中的 g_userName
-            std::wstring uname = g_userName.empty() ? ReadDefaultUserName() : g_userName;
+            std::wstring uname = effUser;
             if (!uname.empty()) cmd += L" --user=\"" + uname + L"\"";
         }
     }
@@ -682,8 +709,6 @@ public:
         if (ppwszOptionalStatusText) *ppwszOptionalStatusText = nullptr;
         if (pcpsiOptionalStatusIcon) *pcpsiOptionalStatusIcon = CPSI_NONE;
 
-        if (_password.empty()) { LogCp(L"GetSerialization: empty password"); return S_OK; }
-
         // 用户名 / 域名：优先用 LogonUI 给的限定名（MACHINE\用户），拆成 domain + user
         std::wstring user = !_username.empty() ? _username : g_userName;
         if (user.empty()) user = ReadDefaultUserName();
@@ -912,13 +937,6 @@ static DWORD WINAPI PreVerifyThread(LPVOID param)
     std::wstring pwd = pp ? *pp : L"";
     delete pp;
 
-    // 空密码不送 LogonUI（否则一样会进错误确认态），直接判错
-    if (pwd.empty())
-    {
-        LogCp(L"PreVerify: empty password -> wrong");
-        BridgeWriteLine(L"VERDICT wrong");
-        return 0;
-    }
     // 同一时刻只跑一个预校验；占用期间重复的 submit 直接丢弃（8s 未回调视为超时，允许重新提交）
     LONG busy = InterlockedCompareExchange(&g_verifyBusy, 0, 0);
     if (busy && (DWORD)(GetTickCount() - (DWORD)busy) < 8000)
@@ -1006,17 +1024,7 @@ static void BridgeOnHostLine(const std::wstring& line)
     if (type == L"submit")
     {
         std::wstring pwd = JsonGetString(json, L"password");
-        // 去重：1.2s 内连按 Enter / 双击造成的同一密码重复 submit 只处理一次
-        static DWORD s_lastSubmitTick = 0;
-        static std::wstring s_lastSubmitPwd;
-        DWORD nowTick = GetTickCount();
-        if (pwd == s_lastSubmitPwd && s_lastSubmitTick && (DWORD)(nowTick - s_lastSubmitTick) < 1200)
-        {
-            LogCp(L"Bridge: duplicate submit ignored (same pwd within 1.2s)");
-            return;
-        }
-        s_lastSubmitTick = nowTick; s_lastSubmitPwd = pwd;
-        // 不再直接把密码送进 LogonUI：先走 PreVerifyThread 本地预校验，错了不触发 LogonUI 错误确认态
+        // 密码原样交给 Windows 验证；空密码、连续重输同一密码也属于有效尝试。
         HANDLE vt = CreateThread(nullptr, 0, PreVerifyThread, new std::wstring(pwd), 0, nullptr);
         if (vt) CloseHandle(vt);
         else LogCp(L"Bridge: CreateThread(PreVerifyThread) failed err=%lu", GetLastError());
@@ -1130,6 +1138,11 @@ static DWORD WINAPI ProbeKeeperThread(LPVOID)
     {
         Sleep(1000);
         if (!g_pcpe) continue;                 // 未被 Advise（已解锁/离开锁屏）→ 不重拉
+        {
+            PhigrConfig cfg = RuntimeConfig();
+            std::wstring eff = EffectiveUser(cfg);
+            if (!cfg.uiEnabled || !PhigrConfig::UserAllowed(cfg, eff)) continue;
+        }
         {
             HWND hostWnd = FindWindowW(L"PhigrOSCefHostWnd", nullptr);
             if (hostWnd && IsWindowVisible(hostWnd))
@@ -1282,6 +1295,14 @@ public:
             }
         }
         if (g_userName.empty()) g_userName = ReadDefaultUserName();
+        {
+            PhigrConfig cfg = RuntimeConfig();
+            if (!cfg.defaultUser.empty())
+            {
+                g_userName = cfg.defaultUser;
+                g_qualifiedUserName.clear();
+            }
+        }
         LogCp(L"SetUserArray -> chosen user=%s", g_userName.c_str());
         if (_cred && !g_userName.empty()) _cred->SetUsername(g_userName);
         return S_OK;

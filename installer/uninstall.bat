@@ -49,6 +49,7 @@ echo [5/6] 正在清理安装时复制的文件...
 if exist "%TARGET%\cef" rmdir /s /q "%TARGET%\cef"
 if exist "%TARGET%\merged_ui" rmdir /s /q "%TARGET%\merged_ui"
 if exist "%TARGET%\cp_probe" rmdir /s /q "%TARGET%\cp_probe"
+if exist "%TARGET%\config.ini" del /f /q "%TARGET%\config.ini"
 if exist "%TARGET%\PhigrOSLogon" rmdir /s /q "%TARGET%\PhigrOSLogon"
 if exist "C:\ProgramData\PhigrOSCP" rmdir /s /q "C:\ProgramData\PhigrOSCP"
 

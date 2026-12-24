@@ -2,34 +2,41 @@
 
 双击 `index.html` 即可通过 `file://` 直接运行（资源全部从相对路径 `assets/` 读取）。
 
-## 运行配置：`config.json`
+## 运行配置：根目录 `config.ini`
 
-`config.json` 与 `index.html` 同目录（安装后位于 `<安装目录>\merged_ui\config.json`）。每次锁屏/登录界面被拉起时读取，改完重启界面即可生效，无需重新编译。
+锁屏实际使用的是安装根目录的 `<安装目录>\config.ini`（与 `install.bat` 同级），完整中文注释模板在源码 `installer\config.ini`。它沿用上游的扁平点号键格式，**每行 `键=值`，不要写 `[节]`**。安装器仅在文件不存在时复制模板，升级不会覆盖已有设置；每次触发登录重新读取，`performance.backgroundResident` 由守卫约每秒热读取。无需重新编译。
 
-```json
-{
-  "resolution": "",
-  "fps": "auto",
-  "music": true,
-  "sfx": true,
-  "backgroundResident": false
-}
+```ini
+ui.enabled=true
+ui.openMode=map
+ui.resolution=auto
+performance.fps=auto
+performance.backgroundResident=false
 ```
 
-| 键 | 类型 | 默认 | 说明 |
-|---|---|---|---|
-| `resolution` | 字符串 | `""` | 渲染分辨率 `"宽x高"`，**留空（或 `"auto"`）自动识别**。合法范围 320x180 ~ 7680x4320。 |
-| `fps` | 整数或 `"auto"` | `"auto"` | `"auto"`（也接受 `"max"`、`""`、缺省）→ 自动使用**显示器最大刷新率**；也可写正整数显式指定（1~500）。同时决定页面主循环节拍与锁屏宿主 CEF 的 OSR 帧率上限。 |
-| `music` | 布尔 | `true` | `false` 关闭循环 BGM（不注入 `assets/bgm_data.js`、不建 AudioContext）。也接受 `"on"/"off"/1/0`。 |
-| `sfx` | 布尔 | `true` | `false` 关闭界面音效。也接受 `"on"/"off"/1/0`。 |
-| `backgroundResident` | 布尔 | `false` | 是否把锁屏界面预热后常驻后台。`true` 可让下次锁屏更快显示，但这份隐藏界面会持续占用约 325–370MB 私有内存（Chromium 渲染子进程）；`false` 只保留轻量守卫，锁屏时才启动界面。守卫约每秒读取一次，解锁状态下关闭会回收预热实例；不写、写错或文件不可读都按 `false` 处理。 |
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `ui.enabled` | `true` | 是否使用自定义登录；`false` 回退 Windows 原生界面。 |
+| `ui.openMode` | `map` | `map` 地图起始，或 `password` 直接打开密码页。 |
+| `ui.resolution` | `auto` | `auto` 或 `宽x高`，例如 `1920x1080`。只改变内部 WebGL/粒子画布，不修改显示模式；宿主 `auto` 软件光栅上限 1920×1080，与屏幕同宽高比的手动值 1280x720～1920x1080 可调。 |
+| `cover.enabled` / `cover.timeoutMs` | `true` / `120000` | 是否启用黑幕及等待宿主显示的超时（毫秒）。 |
+| `login.allowedUsers` / `login.defaultUser` | `*` / 空 | 允许自定义界面的账户（`*` 或逗号分隔）；默认账户，空为当前选中的 Windows 账户。 |
+| `login.avatarSource` / `login.avatarPath` | `windows` / 空 | `windows` 系统头像、`custom` 自定义图片（PNG/JPG/BMP）、`placeholder` 占位。 |
+| `ui.parallax.enabled` | `true` | 鼠标视差总开关。 |
+| `ui.parallax.mapDepth` | `28` | 地图视差最大位移（逻辑像素）。 |
+| `ui.parallax.password.bg` / `.grid` / `.title` / `.side` | `12` / `30` / `24` / `40` | 密码页背景、网格、标题、两侧各层最大位移。 |
+| `audio.enabled` / `audio.bgmEnabled` | `true` / `true` | 音频总开关与 BGM 开关；总开关关闭时两类声音都静音。 |
+| `audio.bgmVolume` / `audio.sfxVolume` | `0.55` / `1.0` | BGM 与界面音效音量，0.0～1.0。 |
+| `audio.passwordLowpassHz` | `520` | 密码页内 BGM 低通截止频率（Hz）。 |
+| `performance.fps` | `auto` | `auto` 使用显示器最大刷新率（上限 240），或 1～240 的整数。同时限制页面主动画目标与 CEF OSR 出帧上限。 |
+| `performance.backgroundResident` | `false` | `true` 解锁后保留预热隐藏界面，下回更快但占约 325–370MB 私有内存；`false` 解锁后回收只留轻量守卫。 |
+| `debug.logLevel` / `debug.logKeepDays` | `info` / `7` | 日志级别与保留天数（`0` 不自动清理）。 |
 
-- **自动分辨率**：按 `window.innerWidth × devicePixelRatio` 的实际像素取整数；`?lite=1`（软件光栅/锁屏宿主）时超过 1920×1080 会等比缩到 1920×1080 以内，避免 4K 屏全画布软件渲染过慢。非 lite 的浏览器预览用完整 DPR 像素。画布尺寸最终还会受 `gl.MAX_VIEWPORT_DIMS` 限制。
-- **手动分辨率**：`resolution` 是页面内部 WebGL / 粒子画布的分辨率（不是改显示器模式），CSS 仍把画布铺满整个窗口，建议填与屏幕同宽高比的值（16:9 屏用 `1280x720`、`1600x900`、`1920x1080`；4:3 屏用 `1024x768` 等）。锁屏宿主走软件光栅，默认自动 1080p 是最清晰的平衡点；设备较慢可在 `1280x720` / `1600x900` 之间调低。
-- **自动帧率**：宿主启动时用 Win32 `EnumDisplaySettings` 枚举当前主显示器、当前分辨率/色深下的非隔行显示模式，取最高刷新率作为默认目标帧率（例如 1080p@240Hz → 240；不会修改系统显示设置）。宿主把检测值同时用于 CEF `windowless_frame_rate` 和页面的 `phigr_hz` 参数。普通浏览器预览拿不到该检测值时 `auto` 回退 60fps。
-- **帧率**：页面主循环（粒子 + 视差）按 `fps` 节流；鼠标移动/显式重绘时，`lite` 下的全屏鱼眼着色器也跟随目标帧率重绘（不再压到 `fps/2`），只有完全静止时才降到约 4fps 的填充漂移重绘。宿主把 `fps` 设置到 CEF `windowless_frame_rate`，因此页面动画（包括短时的开启动画）都不会超过该值。**实际帧率仍受软件光栅性能限制**（宿主禁用了 GPU，CEF 只保证“最高不超过”，渲染不过来时会低于目标）；高刷屏上如实际帧率仍不理想，可把 `resolution` 降到 `1600x900` / `1280x720`。
-- **配置来源**：锁屏宿主启动 `phigr_ui.exe` 时读取 `--config=...config.json`，把 `fps` 用于 OSR，并把原始 JSON 作为 `?phigr_cfg=<URL 编码>`、把检测到的最高刷新率作为 `&phigr_hz=<数字>` 追加到页面 URL；页面优先解析该参数。普通 `http(s)` 预览时页面同步读取同目录 `config.json`；直接双击 `file://` 预览时不读文件，使用默认值（可用 `?phigr_cfg=` 调试）。JSON 写坏时宿主与页面回退默认配置（自动帧率）；超出范围的值会被纠正并在控制台/宿主日志留下 `[config]` 警告。
-- **开发预览配置**：在 `merged_ui` 目录运行 `python -m http.server 8080` 后打开 `http://localhost:8080/index.html?lite=1`，即会读取 `config.json`。
+- **自动分辨率**：按窗口实际像素计算，`?lite=1` 软件光栅时等比封顶 1920×1080；显式 `ui.resolution` 会同样用于世界画布和软件渲染。无效值回退 `auto` 并记录 `[config]`。
+- **帧率与性能**：`auto` 枚举当前主显示器非隔行模式的最高刷新率（如 1080p@240Hz → 240，不修改系统设置），普通浏览器无检测值时回退 60。宿主把上限写入 CEF `windowless_frame_rate` 和页面 `phigr_hz`；页面主动画按 `performance.fps` 控节奏，鼠标移动时 lite 全屏着色器也按目标重绘，静止才降频。`performance.fps` 是上限，软件光栅渲染不过来时实际帧率会更低，可配合较低 `ui.resolution` 或关闭视差。**本分支另行同步了密码输入/开屏绘制节奏：** 新打开动画与提交后的界面切换错峰，隐藏浏览层不会被视差/着色器抢占，加载开屏仍只在本 boot 首次成功登录显示。
+- **音频**：`audio.enabled=false` 静音全部；`audio.bgmEnabled=false` 仅停 BGM，sfx 仍按 `sfxVolume` 播放；关闭 BGM 不建 AudioContext，也不加载解码后的曲线。配置在宿主启动时合并成页面 `phigr_` 运行参数并注入 `RPCN_RUNTIME`。
+- **兼容旧配置**：宿主先读根目录 `config.ini`；若不存在且以 `--ini/--config=...config.json` 指向旧文件才回退 JSON（旧键 `resolution`、`fps`、`music`、`sfx`、`backgroundResident`）。守卫也读根 INI，无 INI 时沿用旧行为。旧 `merged_ui\config.json` 保留作兼容/浏览器预览，不是新安装的首选配置。
+- **浏览器预览**：直接双击 `index.html`（`file://`）不读取任何磁盘配置，使用内置默认值；在该目录运行 `python -m http.server 8080` 打开 `http://localhost:8080/index.html?lite=1` 时只能读取同目录旧 `config.json`，不会读取安装根目录 INI。调试新选项可由宿主日志查看注入的 `phigr_` 参数，或访问带这些参数的本地 URL。
 
 ## 结构
 - **后台预热与首帧**：守卫服务（`phigr_guard`）在开机/解锁后，于 Winlogon 桌面启动隐藏的 `phigr_ui.exe --warm`，把 CEF、页面、字体、头像与世界首帧预热好（完成后挂起渲染）。锁屏时凭据提供程序通过 `WARM_SHOW` 认领该实例；宿主恢复渲染并确认头像，等新的完整帧绘制好才显示窗口，守卫黑幕只盖到这一刻。隐藏预热窗口不显示在用户桌面；若预热宿主不可用则走普通冷启动兜底。

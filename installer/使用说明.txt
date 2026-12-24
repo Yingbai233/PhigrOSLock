@@ -3,39 +3,56 @@ PhigrOSLock 自定义登录界面 v36b 配置增强版（便携安装包）
 原作者：SeaSinvo
 本安装包由 Yingbai233 基于上游 v36b 修改并维护，属于独立社区版本，不代表上游作者发布或认可。
 修改版沿用上游 MIT 许可证及第三方资源声明，详见发布包附带的 README.md 与 THIRD_PARTY_NOTICES.md。
-本包新增：分辨率 / 帧率 / 音乐 / 音效 / 后台常驻配置文件；默认帧率自动取显示器最大刷新率；自动分辨率上限 1920x1080；首屏等真实头像和完整画面就绪后再显示；登录成功后桌面平滑渐显。
+本包同步上游登录密码可靠性修复，新增统一中文 config.ini 配置，并包含开机、绘制与性能优化。
 ================================================
 
 解压后的文件：
   install.bat    双击安装（会请求管理员权限）
   uninstall.bat  双击卸载（会请求管理员权限）
+  config.ini     配置模板（只在首次安装时复制，升级不覆盖已有配置）
   payload\       安装所需的程序文件（安装时复制到 Program Files，请勿单独移动或删除）
 
 安装位置：
-  默认安装到 C:\Program Files\PhigrOSLock（系统盘 SSD）。解压目录只是分发源，安装完成后可以删除；运行时不依赖解压目录，也不会在后台再复制一份运行库。
+  默认安装到 C:\Program Files\PhigrOSLock（系统盘）。解压目录只是分发源，安装完成后可以删除；运行时不依赖解压目录，也不会在后台再复制一份运行库。
 
 安装后调整配置：
-  用记事本打开安装目录下的 merged_ui\config.json，保存后重新锁屏（或注销）即可生效，无需重新编译。
-  默认内容：
-  {
-    "resolution": "",
-    "fps": "auto",
-    "music": true,
-    "sfx": true,
-    "backgroundResident": false
-  }
-  resolution：留空 = 自动识别（lite 模式按屏幕实际像素，最高 1920x1080）；也可写 "1280x720"、"1600x900"、"1920x1080" 等。
-  fps："auto" 默认自动取显示器当前分辨率下的最大刷新率；也可写 1~500 的整数手动限制（如 60、120、240）。实际帧率受软件渲染性能限制，高刷屏上仍卡顿可先降低 resolution，或把 fps 设为 60 等较低值。
-  music：false 关闭循环背景音乐（不加载 bgm_data.js）。
-  sfx：false 关闭全部界面音效。
-  backgroundResident：默认 false，锁屏时才启动界面，只保留轻量守卫；改为 true 后解锁期间会保留预热好的隐藏界面，下次锁屏可直接显示，但后台会持续占用约 325–370MB 私有内存（随运行阶段波动）。解锁时改回 false 会自动回收预热进程。
-  安装包默认 false；需要秒显的机器请把安装目录下 merged_ui\config.json 的该项改为 true。
-  注意：重新运行 install.bat 会用 payload 里的 config.json 覆盖安装目录下已修改的 config.json，请先备份。
+  用记事本打开 C:\Program Files\PhigrOSLock\config.ini，保存后下一次锁屏/登录即可生效，无需重新编译。
+  配置沿用上游的扁平格式：每行“点号键=值”，不要写 [分节]；# 开头为注释。
+  例如：
+    ui.enabled=true
+    ui.openMode=map
+    ui.resolution=auto
+    performance.fps=auto
+    performance.backgroundResident=false
+    audio.enabled=true
+    audio.bgmEnabled=true
+    audio.bgmVolume=0.55
+    audio.sfxVolume=1.0
+    ui.parallax.enabled=true
+    login.avatarSource=windows
+  完整键名、默认值与说明见安装目录 README.md 或项目根目录的 README.md。
+
+  常用性能选项：
+  ui.resolution：auto 自动（宿主软件光栅按屏幕比例封顶 1920x1080）；也可设为 1280x720、1600x900、1920x1080。
+  performance.fps：auto 跟随显示器最高刷新率（上限 240）；也可设 60、120 等整数。实际帧率仍受软件光栅性能限制。
+  ui.parallax.enabled：false 可关闭鼠标视差，减少动画与移动时的工作量。
+  performance.backgroundResident：默认 false，锁屏时才启动，只保留轻量守卫；设为 true 后解锁期间保留预热好的隐藏界面，下次锁屏更快，但会持续占用约 325-370MB 私有内存。解锁时改回 false 会自动回收预热进程。守卫约每秒热读取该项。
+  audio.bgmEnabled：false 只关闭循环 BGM；audio.enabled=false 会静音全部音频。
+
+  兼容与升级：
+  新版本优先读取安装根目录 config.ini。旧安装的 merged_ui\config.json 仅作为回退/浏览器预览保留。
+  重新运行 install.bat 不会覆盖已存在的 config.ini；想从模板重来，请先备份并删除 config.ini。
+  若修改损坏或值超出范围，会回退默认值并写入配置警告。
+
+登录与性能：
+  密码就是原来的 Windows 账户密码，登录验证由 Windows 完成。长按按键不会重复提交，松开后重新按 Enter 可再次提交。
+  首次开机成功登录会显示加载开屏；同一启动周期后续锁屏解锁不再重复显示。桌面渐隐、密码页与开屏均保留原视觉。
+  如出现异常，可查看 C:\ProgramData\PhigrOSCP\cefhost.log、guard.log 与 cp.log。
 
 install.bat 会做什么：
   1. 关闭正在运行的旧版本程序
   2. 把运行文件和卸载脚本复制到 C:\Program Files\PhigrOSLock
-  3. 启用 PhigrOSLock 自定义登录界面
+  3. 启用 PhigrOSLock 自定义登录界面，保留已有 config.ini
   4. 关闭 Windows 自带的锁屏画面，让 Win+L 或开机直接进入自定义登录界面
   5. 确认系统桌面能够正常启动
   6. 配置开机自动启动的登录保护，避免开机时闪出 Windows 原生登录界面
@@ -46,11 +63,10 @@ uninstall.bat 会做什么：
   2. 移除开机启动保护
   3. 移除自定义登录界面
   4. 恢复 Windows 默认锁屏和登录设置
-  5. 清理安装时复制的程序文件（包含 config.json）
+  5. 清理安装时复制的程序文件和 config.ini
   6. 检查卸载是否完成
 
 使用提示：
-  - 登录密码就是原来的 Windows 账户密码，登录流程与系统一致。
   - 安装完成后不要移动或删除 C:\Program Files\PhigrOSLock，否则自定义界面可能无法正常显示。
   - 如果想回到 Windows 原生登录界面，在自定义界面点击「返回」，或按 Esc / F12 / Alt+F4，本次会退出自定义界面。
   - 卸载请双击 C:\Program Files\PhigrOSLock\uninstall.bat（也可运行安装包中的 uninstall.bat），完成后按 Win+L 或注销确认效果。

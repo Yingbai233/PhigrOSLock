@@ -11,6 +11,7 @@
 #include <tlhelp32.h>
 #include <stdio.h>
 #include <string>
+#include "../common/phigr_config.h"
 
 static const wchar_t* kLogPath = L"C:\\ProgramData\\PhigrOSCP\\guard.log";
 static const wchar_t* kCoverClass = L"PhigrOSGuardWnd";
@@ -185,9 +186,17 @@ static void MaybeSpawnWarmHost(bool inLock)
             {
                 std::wstring cfgRoot = cfgDir.substr(0, up);
                 cfgDir = cfgRoot;
-                bool enabled = BackgroundResidentEnabled(cfgRoot + L"\\merged_ui\\config.json");
+                std::wstring ini = cfgRoot + L"\\config.ini";
+                bool hasIni = GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES;
+                bool enabled = false;
+                if (hasIni)
+                {
+                    PhigrConfig c = PhigrConfig::Load(ini.c_str());
+                    enabled = c.uiEnabled && c.coverEnabled && c.backgroundResident && PhigrConfig::AllowedIsAll(c);
+                }
+                else enabled = BackgroundResidentEnabled(cfgRoot + L"\\merged_ui\\config.json");
                 if (!g_backgroundResidentKnown || enabled != g_backgroundResident)
-                    LogGuard(L"guard: backgroundResident=%s (config.json; default false)", enabled ? L"true" : L"false");
+                    LogGuard(L"guard: backgroundResident=%s (%s; default false)", enabled ? L"true" : L"false", hasIni ? L"config.ini" : L"config.json");
                 g_backgroundResident = enabled;
                 g_backgroundResidentKnown = true;
             }
@@ -248,9 +257,11 @@ static void MaybeSpawnWarmHost(bool inLock)
         LogGuard(L"guard: warm preloader uses fast system-SSD runtime cache");
     }
     std::wstring url = GuardFileUrl(launchRoot + L"\\merged_ui\\index.html") + L"?lite=1";
+    std::wstring iniPath = root + L"\\config.ini";
+    bool useIni = GetFileAttributesW(iniPath.c_str()) != INVALID_FILE_ATTRIBUTES;
     std::wstring cmd = L"\"" + launchUi + L"\" --warm --sec=0 --url=" + url +
-                       L" --udf=C:\\ProgramData\\PhigrOSCP\\cef_udf5 --config=\"" +
-                       root + L"\\merged_ui\\config.json\"";
+                       L" --udf=C:\\ProgramData\\PhigrOSCP\\cef_udf5 ";
+    cmd += useIni ? (L"--ini=\"" + iniPath + L"\"") : (L"--config=\"" + root + L"\\merged_ui\\config.json\"");
     STARTUPINFOW si = {}; si.cb = sizeof(si);
     PROCESS_INFORMATION pi = {};
     // 守卫运行在 SYSTEM 的 WinSta0\Winlogon；子进程继承这一桌面，隐藏预热，用户桌面看不到。
@@ -331,10 +342,35 @@ static int GuardMain()
     bool seenWinlogon = false;
     bool timedOut = false;     // 本次遮挡是否已超过 120s 超时
     bool coverShowing = false;
+    bool cfgAllowCover = true;
+    int cfgTimeoutMs = 120000;
+    ULONGLONG lastCfgRead = 0;
+    std::wstring guardRoot;
+    {
+        wchar_t gm[MAX_PATH] = {};
+        if (GetModuleFileNameW(nullptr, gm, MAX_PATH))
+        {
+            std::wstring p = gm;
+            size_t a = p.find_last_of(L"\\/"), b = a == std::wstring::npos ? std::wstring::npos : p.find_last_of(L"\\/", a - 1);
+            if (b != std::wstring::npos) guardRoot = p.substr(0, b);
+        }
+    }
     for (;;)
     {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
         ULONGLONG now = GetTickCount64();
+        if (!lastCfgRead || now - lastCfgRead >= 1000)
+        {
+            lastCfgRead = now;
+            std::wstring ini = guardRoot + L"\\config.ini";
+            if (!guardRoot.empty() && GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES)
+            {
+                PhigrConfig c = PhigrConfig::Load(ini.c_str());
+                cfgAllowCover = c.uiEnabled && c.coverEnabled && PhigrConfig::AllowedIsAll(c);
+                cfgTimeoutMs = c.coverTimeoutMs;
+            }
+            else { cfgAllowCover = true; cfgTimeoutMs = 120000; }
+        }
         bool inLock = InputIsWinlogon();
         if (inLock != g_inLock)
         {
@@ -367,7 +403,7 @@ static int GuardMain()
         }
         bool evtSet = UnlockEventSet();
         bool consent = inLock && ForegroundIsConsent();
-        bool allow = inLock && !hostVisible && !consent && !g_sessionHostSeen && (!bootDone || evtSet || g_lockArmed);
+        bool allow = cfgAllowCover && inLock && !hostVisible && !consent && !g_sessionHostSeen && (!bootDone || evtSet || g_lockArmed);
         if (!allow)
         {
             if (coverShowing)
@@ -387,11 +423,11 @@ static int GuardMain()
                 coverStart = now;
                 if (bootDone) LogGuard(L"guard: unlock cover armed (evt=%d armed=%d, host not ready)", (int)evtSet, (int)g_lockArmed);
             }
-            if (!timedOut && now - coverStart > 120000)
+            if (!timedOut && now - coverStart > (ULONGLONG)cfgTimeoutMs)
             {
                 timedOut = true;
                 if (coverShowing) { ShowWindow(g_wnd, SW_HIDE); coverShowing = false; }
-                LogGuard(L"guard: cover timeout 120s (host never appeared) -> reveal native UI");
+                LogGuard(L"guard: cover timeout %dms (host never appeared) -> reveal native UI", cfgTimeoutMs);
             }
             if (!timedOut)
             {

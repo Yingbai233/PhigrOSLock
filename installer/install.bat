@@ -51,6 +51,7 @@ copy /Y "%SRC%\README.md" "%BASE%\README.md" >nul 2>&1
 copy /Y "%SRC%\install.bat" "%BASE%\install.bat" >nul
 copy /Y "%SRC%\uninstall.bat" "%BASE%\uninstall.bat" >nul
 copy /Y "%SRC%\*.txt" "%BASE%\" >nul 2>&1
+if not exist "%BASE%\config.ini" copy /Y "%SRC%\config.ini" "%BASE%\config.ini" >nul
 if not exist "C:\ProgramData\PhigrOSCP" mkdir "C:\ProgramData\PhigrOSCP"
 set "FAST=C:\ProgramData\PhigrOSCP\runtime_fast"
 if /I "%BASE:~0,2%"=="%SystemDrive%" goto :skip_runtime_mirror
@@ -107,6 +108,7 @@ if not exist "%BASE%\cef\phigr_guard.exe" set OK=0
 if not exist "%BASE%\cef\libcef.dll" set OK=0
 if not exist "%BASE%\merged_ui\index.html" set OK=0
 if not exist "%BASE%\merged_ui\config.json" set OK=0
+if not exist "%BASE%\config.ini" set OK=0
 if "%OK%"=="0" (
   echo [错误] 安装检查未通过，请检查磁盘空间，或确认安全软件没有拦截。
   pause

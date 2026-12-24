@@ -26,6 +26,7 @@
 #include "include/cef_render_handler.h"
 #include "include/cef_parser.h"
 #include "include/cef_values.h"
+#include "../../common/phigr_config.h"
 
 static const wchar_t* kLogPath = L"C:\\ProgramData\\PhigrOSCP\\cefhost.log";
 static ULONGLONG g_t0 = 0;
@@ -38,6 +39,8 @@ static const int kMaxFps = 500;     // 与页面 config.json 的允许上限保�
 static int g_hostHz = 60;           // 当前显示模式支持的最高刷新率（Win32 枚举显示模式；自动帧率用）
 static int g_fps = 60;              // 实际 OSR 帧率上限：fps="auto" → g_hostHz，数字 → 显式值，限制 1~kMaxFps
 static std::wstring g_cfgQuery;     // "phigr_cfg=...&phigr_hz=<detected>"，追加到 g_url 交给页面
+static PhigrConfig g_hostIni;       // config.ini（宿主模式主配置）
+static bool g_useIni = false;
 static CefRefPtr<CefBrowser> g_browser;
 static std::vector<unsigned char> g_frame;
 static std::vector<unsigned char> g_fxFrame;   // 错误脉冲时在宿主侧叠加红幕的帧缓冲（不写回 CEF 帧）
@@ -1114,9 +1117,42 @@ static int DetectMaxRefreshRate()
 static void LoadHostConfig(const std::wstring& path)
 {
     g_cfgQuery.clear();
+    g_useIni = false;
     g_hostHz = DetectMaxRefreshRate();
     g_fps = g_hostHz;                   // 缺省/自动：显示器最大刷新率
     std::wstring hzQuery = L"phigr_hz=" + std::to_wstring(g_hostHz) + L"&phigr_direct=1";
+    {
+        size_t dot = path.find_last_of(L'.');
+        std::wstring ext = (dot == std::wstring::npos) ? L"" : path.substr(dot);
+        if (_wcsicmp(ext.c_str(), L".ini") == 0)
+        {
+            g_hostIni = PhigrConfig::Load(path.c_str());
+            g_useIni = true;
+            const PhigrConfig& c = g_hostIni;
+            g_fps = c.fpsAuto ? (g_hostHz > 240 ? 240 : g_hostHz) : c.fps;
+            if (g_fps < 1) g_fps = 1;
+            wchar_t bgv[32], sfv[32];
+            swprintf(bgv, 32, L"%.3f", c.bgmVolume);
+            swprintf(sfv, 32, L"%.3f", c.sfxVolume);
+            g_cfgQuery = L"phigr_ini=1&phigr_hz=" + std::to_wstring(g_hostHz)
+                + L"&phigr_fps=" + (c.fpsAuto ? std::wstring(L"auto") : std::to_wstring(g_fps))
+                + L"&phigr_direct=1&phigr_res=" + c.resolution
+                + L"&phigr_open=" + c.openMode
+                + L"&phigr_warm=" + std::wstring(g_warmMode ? L"1" : L"0")
+                + L"&phigr_audio=" + std::wstring(c.audioEnabled ? L"1" : L"0")
+                + L"&phigr_bgm=" + std::wstring(c.bgmEnabled ? L"1" : L"0")
+                + L"&phigr_bgmvol=" + bgv + L"&phigr_sfxvol=" + sfv
+                + L"&phigr_lp=" + std::to_wstring(c.passwordLowpassHz)
+                + L"&phigr_par=" + std::wstring(c.parallaxEnabled ? L"1" : L"0")
+                + L"&phigr_mapdepth=" + std::to_wstring(c.mapDepth)
+                + L"&phigr_pbg=" + std::to_wstring(c.pBg) + L"&phigr_pgrid=" + std::to_wstring(c.pGrid)
+                + L"&phigr_ptitle=" + std::to_wstring(c.pTitle) + L"&phigr_pside=" + std::to_wstring(c.pSide);
+            Log(L"config: loaded INI %s -> fps=%d (%s), resolution=%s, openMode=%s, audio=%s/%s, lowpass=%dHz, logLevel=%s",
+                path.c_str(), g_fps, c.fpsAuto ? L"auto" : L"explicit", c.resolution.c_str(), c.openMode.c_str(),
+                c.audioEnabled ? L"on" : L"off", c.bgmEnabled ? L"on" : L"off", c.passwordLowpassHz, c.logLevel.c_str());
+            return;
+        }
+    }
     std::vector<unsigned char> data;
     if (!ReadWholeFileW(path, data))
     {
@@ -1177,6 +1213,7 @@ static void AppendConfigToUrl()
     std::wstring base = (hash == std::wstring::npos) ? g_url : g_url.substr(0, hash);
     base += (base.find(L'?') == std::wstring::npos) ? L"?" : L"&";
     base += g_cfgQuery;
+    if (g_useIni && g_warmMode && base.find(L"&phigr_warm=") == std::wstring::npos) base += L"&phigr_warm=1";
     g_url = base + frag;
 }
 
@@ -1480,6 +1517,48 @@ static void InvalidateAvatarCache()
 
 static std::wstring BuildUserPictureDataUri()
 {
+    if (g_useIni && g_hostIni.avatarSource == L"placeholder")
+    {
+        Log(L"userpic: login.avatarSource=placeholder -> page placeholder");
+        return L"";
+    }
+    if (g_useIni && g_hostIni.avatarSource == L"custom")
+    {
+        std::wstring path = g_hostIni.avatarPath;
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (path.empty() || !GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad) || (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+        {
+            InvalidateAvatarCache();
+            Log(L"userpic: custom avatar missing -> page placeholder");
+            return L"";
+        }
+        ULONGLONG fileSize = ((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        ULONGLONG createTime = ((ULONGLONG)fad.ftCreationTime.dwHighDateTime << 32) | fad.ftCreationTime.dwLowDateTime;
+        ULONGLONG writeTime = ((ULONGLONG)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
+        EnsureAvatarCacheLoaded();
+        if (fileSize > 0 && fileSize <= 8ULL * 1024 * 1024 && g_avatarCache.valid &&
+            _wcsicmp(g_avatarCache.source.c_str(), path.c_str()) == 0 && g_avatarCache.fileSize == fileSize &&
+            g_avatarCache.createTime == createTime && g_avatarCache.writeTime == writeTime)
+        {
+            Log(L"avatar-cache: HIT custom %s", path.c_str());
+            return g_avatarCache.uri;
+        }
+        std::vector<unsigned char> bytes;
+        std::wstring uri;
+        const wchar_t* mime = nullptr;
+        if (fileSize > 0 && fileSize <= 8ULL * 1024 * 1024 && ReadWholeFileW(path, bytes) && (mime = ImageMimeOf(bytes)) != nullptr)
+        {
+            std::string b64 = Base64OfBytes(bytes);
+            uri = L"data:"; uri += mime; uri += L";base64,";
+            uri += std::wstring(b64.begin(), b64.end());
+            SaveAvatarCache(path, fileSize, createTime, writeTime, uri);
+            Log(L"userpic: custom %s (%lu bytes)", path.c_str(), (unsigned long)bytes.size());
+            return uri;
+        }
+        InvalidateAvatarCache();
+        Log(L"userpic: custom avatar unreadable/unsupported -> page placeholder");
+        return L"";
+    }
     if (g_userName.empty())
     {
         // 预热宿主尚未被 CP 认领时还没有 --user。先使用上次同一头像缓存做首次绘制；
@@ -2312,7 +2391,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         Log(L"warm: early claim -> cancel hidden warm-up and restore resting page");
                         if (g_browser.get() && g_browser->GetMainFrame().get())
                         {
-                            std::wstring js = L"window.RPCN_Warmup && window.RPCN_Warmup.cancel();";
+                            std::wstring js = L"window.RPCN_Warmup && window.RPCN_Warmup.cancel(true);";
                             g_browser->GetMainFrame()->ExecuteJavaScript(js, g_browser->GetMainFrame()->GetURL(), 0);
                         }
                     }
@@ -2413,6 +2492,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     g_url = getArg(L"--url=");
     g_udf = getArg(L"--udf=");
     std::wstring cfgPath = getArg(L"--config=");
+    std::wstring iniArg = getArg(L"--ini=");
+    if (!iniArg.empty()) cfgPath = iniArg;
     g_userName = getArg(L"--user=");   // CP 传入的默认登录用户名（用于读取该用户的 Windows 账户头像）
     while (!g_userName.empty() && (g_userName.back() == L'"' || g_userName.back() == L' ')) g_userName.pop_back();   // 防止 --user 是整段带引号参数的末尾
     g_warmMode = wcsstr(cmd, L" --warm") != nullptr;
@@ -2444,11 +2525,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     if (cfgPath.empty())
     {
-        // 未传 --config 时按安装布局找：<root>\cef\phigr_ui.exe → <root>\merged_ui\config.json
+        // 未传参数时按安装布局找：<root>\cef\phigr_ui.exe → <root>\config.ini，旧安装回退 config.json
         std::wstring d = exe;
         size_t sl = d.find_last_of(L"\\/");
         if (sl != std::wstring::npos) d = d.substr(0, sl);
-        cfgPath = d + L"\\..\\merged_ui\\config.json";
+        std::wstring root = d + L"\\..";
+        std::wstring ini = root + L"\\config.ini";
+        cfgPath = (GetFileAttributesW(ini.c_str()) != INVALID_FILE_ATTRIBUTES) ? ini : (root + L"\\merged_ui\\config.json");
     }
     LoadHostConfig(cfgPath);
     AppendConfigToUrl();

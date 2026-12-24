@@ -24,7 +24,8 @@ PhigrOSLock 是一个非官方粉丝项目，以 Phigros 第九章视觉风格�
 
 本发布为 **v36b 配置增强版**，与上游 v36b 相比主要包含以下修改：
 
-- 新增 `config.json` 配置，可选择渲染分辨率、限制目标帧率、开关背景音乐与界面音效，以及配置后台常驻预热。
+- 同步上游登录可靠性修复：长按按键只计一次、每次按 Enter 均可提交、密码交给 Windows 原生验证；保留本分支的隐藏预热，并新增密码页错峰节拍、隐藏时不抢渲染等性能选项。
+- 新增统一中文 `config.ini`（沿用上游的扁平点号键格式），可配置界面、账户、头像、遮罩、视差、音频与性能；安装器首次安装复制模板，升级不覆盖已有设置。旧安装的 `merged_ui\config.json` 仍可回退读取。
 - 优化首次开机、锁屏显示、密码校验、首次打开动画、桌面渐隐与加载开屏的响应和绘制效率；加载开屏仅在本次系统启动后的首次成功登录时显示。
 - 合并后台服务并延迟释放世界画布位图，减少 CEF 辅助进程与内存占用；提供头像缓存、BGM 预解码、隐藏预热与快速回退路径。
 - 统一部署至系统盘单份运行时；非系统盘安装保留自动校验的快速缓存。
@@ -194,31 +195,52 @@ merged_ui/index.html
 
 页面资源和事件说明见 [merged\_ui/README.md](merged_ui/README.md)。
 
-## 运行配置（config.json）
+## 运行配置（config.ini）
 
-页面配置位于 `merged_ui\config.json`，安装后是 `<安装目录>\merged_ui\config.json`。改完**重启锁屏宿主即可生效，不需要重新编译**：
+统一配置位于安装根目录 `<安装目录>\config.ini`，与 `install.bat` 同级。`installer\config.ini` 是完整的中文注释模板；安装器只在目标不存在时复制，升级不会覆盖已有设置。
 
-```json
-{
-  "resolution": "",
-  "fps": "auto",
-  "music": true,
-  "sfx": true,
-  "backgroundResident": false
-}
+格式沿用上游：**每行 `键=值`，键名保留点号，不使用 `[分节]`**；`#` 开头为注释，值两端空白会被忽略。修改后下一次锁屏/登录重新读取（`performance.backgroundResident` 由守卫约每秒热读取）；无需重新编译，也无需手动重启服务。
+
+```ini
+ui.enabled=true
+ui.openMode=map
+ui.resolution=auto
+performance.fps=auto
+performance.backgroundResident=false
 ```
 
 | 配置项 | 默认值 | 说明 |
 |---|---|---|
-| `resolution` | `""` | 页面内部渲染分辨率，格式 `"宽x高"`。**留空（或 `"auto"`）为自动识别**：按窗口实际像素渲染；`?lite=1` 软件渲染模式下自动等比封顶到 1920×1080。锁屏宿主内是软件光栅，卡顿时可手动设为 `"1280x720"` / `"1600x900"`；不卡可设 `"1920x1080"` 或更高，建议与屏幕同宽高比。 |
-| `fps` | `"auto"` | 目标帧率。`"auto"`（也接受 `"max"`、空字符串或缺省）自动取主显示器的最大刷新率（锁屏宿主用 Win32 枚举当前分辨率/色深下最高的非隔行模式，不修改系统显示设置）；也可写整数 1~500 显式指定。同时控制页面主循环节流和 CEF 宿主 OSR 出帧上限。实际帧率仍受软件光栅性能限制，高刷屏上若不够流畅可降低 `resolution`。 |
-| `music` | `true` | `false`：完全关闭循环 BGM，不加载约 1.55MB 的 `assets/bgm_data.js`，也不创建 AudioContext。 |
-| `sfx` | `true` | `false`：关闭全部界面音效（启动 / 正确 / 错误 / 退出 / 点击 Tap3）。 |
-| `backgroundResident` | `false` | `true`：解锁后在锁屏桌面的隐藏窗口里保留一份预热好的界面，下次锁屏直接显示；代价是后台保留预热进程及其约 325–370MB 私有内存。`false`（默认）：不保留预热界面，只留约 5MB 的轻量守卫，锁屏时再启动。守卫约每秒检查一次，解锁状态下改成 `false` 会自动回收隐藏的预热实例；锁屏使用中不会强行终止。 |
+| `ui.enabled` | `true` | 是否接管自定义登录；`false` 使用 Windows 原生登录界面。 |
+| `ui.openMode` | `map` | 进入后的页面：`map` 地图，或 `password` 直接打开密码页。 |
+| `ui.resolution` | `auto` | `auto`，或 `宽x高`（例如 `1920x1080`）。控制页面内部 WebGL/粒子画布，不改变显示器模式。宿主 `auto` 在软件光栅下等比封顶 1920×1080。 |
+| `cover.enabled` | `true` | 是否启用启动/锁屏时的黑幕遮挡。 |
+| `cover.timeoutMs` | `120000` | 等待宿主显示的最长时间，超时回退到原生登录界面。 |
+| `login.allowedUsers` | `*` | 允许使用自定义界面的账户：`*` 全部，或逗号分隔的账户名。 |
+| `login.defaultUser` | 空 | 默认账户；留空使用当前选中的 Windows 账户。 |
+| `login.avatarSource` | `windows` | `windows` 系统头像、`custom` 自定义图片、`placeholder` 占位头像。 |
+| `login.avatarPath` | 空 | `login.avatarSource=custom` 时的图片路径（PNG/JPG/BMP）。 |
+| `ui.parallax.enabled` | `true` | 是否启用鼠标视差；关闭后不更新视差位移。 |
+| `ui.parallax.mapDepth` | `28` | 地图视差最大位移。 |
+| `ui.parallax.password.bg` | `12` | 密码页背景、`grid` 网格、`title` 标题、`side` 两侧各层最大位移。 |
+| `ui.parallax.password.grid` | `30` | 同上。 |
+| `ui.parallax.password.title` | `24` | 同上。 |
+| `ui.parallax.password.side` | `40` | 同上。 |
+| `audio.enabled` | `true` | 音频总开关；关闭后 BGM 与界面音效均静音。 |
+| `audio.bgmEnabled` | `true` | 是否启用循环 BGM；`false` 时不播放。 |
+| `audio.bgmVolume` | `0.55` | BGM 音量，0.0～1.0。 |
+| `audio.sfxVolume` | `1.0` | 界面音效音量，0.0～1.0。 |
+| `audio.passwordLowpassHz` | `520` | 密码页内 BGM 低通截止频率（Hz）。 |
+| `performance.fps` | `auto` | `auto` 跟随显示器最高刷新率（上限 240）；或写 1～240 的整数，同时限制页面主动画与宿主 OSR 出帧。 |
+| `performance.backgroundResident` | `false` | `true` 解锁后保留隐藏的预热界面（更快，但多占约 325–370MB 私有内存）；`false` 解锁后回收，仅保留守卫。守卫约每秒热读取此键。 |
+| `debug.logLevel` | `info` | `debug` / `info` / `warn` / `error`。 |
+| `debug.logKeepDays` | `7` | 日志保留天数；`0` 不自动清理。 |
 
-* 锁屏宿主启动时读取配置，把 `fps` 写入 CEF `windowless_frame_rate`，把检测到的显示器最大刷新率作为 `phigr_hz` 和整份 JSON 一起交给页面；页面也支持 `http(s)` 预览时直接读取同一份 `config.json`（普通浏览器拿不到宿主检测值，`auto` 回退 60fps）。
-* 直接双击 `index.html`（`file://`）的浏览器预览不会读取配置，使用上面默认值；要预览配置项可在 `merged_ui` 目录运行 `python -m http.server 8080`，访问 `http://localhost:8080/index.html?lite=1&stats=1`。
-* 详细说明与调试参数见 [merged\_ui/README.md](merged_ui/README.md)。
+* `ui.resolution`、`performance.fps` 是本分支为原 `config.json` 提供的等价选项；原 `resolution`、`fps`、`music`、`sfx`、`backgroundResident` 已分别映射到上表的新键。`music`/`sfx` 等价于 `audio.enabled && audio.bgmEnabled` 与 `audio.enabled`；不支持或损坏的项回退默认并记录 `[config]` 警告。
+* 凭据提供程序、登录宿主、守卫共用同一份解析器与默认值。宿主优先读取根目录 `config.ini`，仅在它不存在且通过 `--config=...config.json` 启动的旧安装中回退读取旧 JSON。
+* 普通浏览器预览不会读取根目录 INI：仍可读取 `merged_ui\config.json`（旧格式）或使用 URL 参数。锁屏宿主实际加载值会写入 `C:\ProgramData\PhigrOSCP\cefhost.log` 的 `config: loaded INI ...` 与 `phigr_ui start ... url=`；详细说明见 [merged\_ui/README.md](merged_ui/README.md)。
+* 直接双击 `index.html`（`file://`）或 `http(s)` 预览与锁屏宿主是不同运行方式；`auto` 在普通浏览器预览回退 60fps，在宿主使用显示器最大刷新率（上限 240）。
+* 详细说明、登录修复和调试参数见 [merged\_ui/README.md](merged_ui/README.md)。
 
 ## 构建原生组件
 
