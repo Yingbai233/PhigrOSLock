@@ -2,12 +2,11 @@
 
 **基于 Phigros 视觉风格的 Windows 自定义登录界面**
 
-**v36b 配置增强版 · 社区维护分支**
+**优化版 · 社区维护分支**
 
 - 原始项目：[SeaSinvo/PhigrOSLock](https://github.com/SeaSinvo/PhigrOSLock)
 - 原作者：SeaSinvo
 - 本修改版维护者：Yingbai233
-- 上游基线：v36b
 - 发布页：[GitHub Releases](https://github.com/Yingbai233/PhigrOSLock/releases)
 
 > **版本与署名说明：** 本仓库是 Yingbai233 基于 SeaSinvo 的 PhigrOSLock 所作的独立社区修改版，不是上游作者的官方发布，也不代表上游作者对本修改版的认可、授权或背书。修改版保留上游的 MIT 许可证、版权声明及第三方资源声明，并在此基础上补充功能、性能优化与文档。上游后续版本（包括 v37）与本分支分别维护。
@@ -22,7 +21,7 @@ PhigrOSLock 是一个非官方粉丝项目，以 Phigros 第九章视觉风格�
 
 ## 本版概述
 
-本发布为 **v36b 配置增强版**，与上游 v36b 相比主要包含以下修改：
+本发布为 **v36b 优化版**，与上游 v36b 相比主要包含以下修改：
 
 - 同步上游登录可靠性修复：长按按键只计一次、每次按 Enter 均可提交、密码交给 Windows 原生验证；保留本分支的隐藏预热，并新增密码页错峰节拍、隐藏时不抢渲染等性能选项。
 - 新增统一中文 `config.ini`（沿用上游的扁平点号键格式），可配置界面、账户、头像、遮罩、视差、音频与性能；安装器首次安装复制模板，升级不覆盖已有设置。旧安装的 `merged_ui\config.json` 仍可回退读取。
