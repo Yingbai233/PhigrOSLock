@@ -10,6 +10,7 @@
 #include <sddl.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <thread>
 #include <cstdarg>
 #include <cstdio>
@@ -875,16 +876,37 @@ static int RunDesktopFadeOverlay()
     }
 
     // 阶段 3：纯黑 alpha 255 → 0，smoothstep 曲线，900ms 左右。
-    // 用 QPC 计时，并临时把系统睡眠粒度降到 1ms（只持续这 ~0.9 秒），
-    // 不再依赖默认 ~15.6ms 的 Sleep 步进，避免渐隐出现台阶和顿挫。
-    // 不直接阻塞在 DwmFlush 上：该调用在部分桌面/合成器状态下可能长时间不返回。
+    // 旧版用 Sleep(1) 改透明度，更新频率约 280Hz，既可能高于显示器刷新率，又和 DWM 的
+    // 合成节拍错相：同一帧里有时改两次，下一帧却没有新值，看起来就会轻微跳顿。
+    // 现在每个新透明度只交给 DWM 呈现一次，用 DwmFlush 跟随后台合成器的下一次提交；
+    // 实际刷新率由系统决定（60/120/144/240Hz 都能对齐），不再靠猜 Sleep 时长。
+    typedef HRESULT (WINAPI *DwmFlushFn)();
+    typedef HRESULT (WINAPI *DwmIsCompositionEnabledFn)(BOOL*);
+    HMODULE dwmLib = LoadLibraryW(L"dwmapi.dll");
+    DwmFlushFn dwmFlush = dwmLib ? (DwmFlushFn)GetProcAddress(dwmLib, "DwmFlush") : nullptr;
+    DwmIsCompositionEnabledFn dwmIsEnabled = dwmLib ? (DwmIsCompositionEnabledFn)GetProcAddress(dwmLib, "DwmIsCompositionEnabled") : nullptr;
+    BOOL compositionOn = TRUE;
+    if (dwmIsEnabled && FAILED(dwmIsEnabled(&compositionOn))) compositionOn = TRUE;
+    bool framePaced = dwmFlush && compositionOn;
+    // 给 Explorer 的桌面首个合成帧留出提交时间；遮罩此刻仍是纯黑，所以多等一两帧不会露出白底。
+    if (framePaced)
+    {
+        for (int settle = 0; settle < 2; ++settle)
+        {
+            if (FAILED(dwmFlush())) { framePaced = false; break; }
+        }
+    }
     timeBeginPeriod(1);
-    Log(L"fade: starting desktop reveal (%dms smoothstep, 1ms paced)", kFadeOverlayMs);
+    Log(L"fade: starting desktop reveal (%dms smoothstep, %s)", kFadeOverlayMs, framePaced ? L"DWM frame-paced" : L"1ms timer fallback");
     LARGE_INTEGER qpf, qStart, qNow;
     QueryPerformanceFrequency(&qpf);
     QueryPerformanceCounter(&qStart);
     int lastAlpha = 255;
     int updates = 0;
+    int flushFrames = 0;
+    int instantFlushes = 0;
+    LARGE_INTEGER qPrevPresent = {};
+    std::vector<double> presentGaps;
     for (;;)
     {
         PumpFadeMessages();
@@ -902,10 +924,52 @@ static int RunDesktopFadeOverlay()
             ++updates;
         }
         if (t >= 1.0) break;
-        Sleep(1);
+        if (framePaced)
+        {
+            HRESULT hr = dwmFlush();
+            if (FAILED(hr))
+            {
+                Log(L"fade: DwmFlush failed hr=0x%08lx -> 1ms timer fallback", (unsigned long)hr);
+                framePaced = false;
+                continue;
+            }
+            LARGE_INTEGER qPresent;
+            QueryPerformanceCounter(&qPresent);
+            ++flushFrames;
+            if (flushFrames > 1)
+            {
+                double gap = (double)(qPresent.QuadPart - qPrevPresent.QuadPart) * 1000.0 / (double)qpf.QuadPart;
+                if (gap < 0.25) ++instantFlushes;
+                if (selfTest) presentGaps.push_back(gap);
+            }
+            qPrevPresent = qPresent;
+            // 远程/虚拟显示驱动不进行真正的垂直同步时可能立刻返回；退回高精度计时，避免空转。
+            if (flushFrames >= 12 && instantFlushes >= flushFrames - 1)
+            {
+                Log(L"fade: DWM flush is not pacing frames -> 1ms timer fallback");
+                framePaced = false;
+            }
+        }
+        else
+        {
+            Sleep(1);
+        }
     }
     timeEndPeriod(1);
-    Log(L"fade: desktop reveal done, elapsed=%llums (curve=%dms, updates=%d)", GetTickCount64() - t0, kFadeOverlayMs, updates);
+    if (dwmLib) FreeLibrary(dwmLib);
+    if (selfTest && !presentGaps.empty())
+    {
+        std::vector<double> sorted = presentGaps;
+        std::sort(sorted.begin(), sorted.end());
+        double sum = 0;
+        for (double gap : sorted) sum += gap;
+        size_t at50 = (sorted.size() - 1) * 50 / 100;
+        size_t at95 = (sorted.size() - 1) * 95 / 100;
+        size_t at99 = (sorted.size() - 1) * 99 / 100;
+        Log(L"fade: presentation cadence samples=%zu avg=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms max=%.2fms",
+            sorted.size(), sum / sorted.size(), sorted[at50], sorted[at95], sorted[at99], sorted.back());
+    }
+    Log(L"fade: desktop reveal done, elapsed=%llums (curve=%dms, updates=%d, dwmFrames=%d)", GetTickCount64() - t0, kFadeOverlayMs, updates, flushFrames);
     ShowWindow(hwnd, SW_HIDE);
     DestroyWindow(hwnd);
     Sleep(150);   // 给异步日志线程留出落盘时间；窗口已销毁，用户看不到这段等待
