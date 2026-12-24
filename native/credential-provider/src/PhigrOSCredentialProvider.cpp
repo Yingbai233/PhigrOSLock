@@ -117,6 +117,7 @@ static volatile LONG g_retryCount = 0;       // 宿主异常退出后的重拉�
 static volatile LONG g_verifyBusy = 0;       // 预校验/提交占用标记：0=空闲；非0=占用时刻（GetTickCount），8s 超时
 static volatile LONG g_exitToNative = 0;     // 用户在地图页点「返回」要求退出本次自定义界面回原生：本次锁屏内不再重拉宿主（UnAdvise 复位）
 static volatile LONG g_hostEverVisible = 0;  // 本次锁屏里自定义宿主窗口是否已经真正显示过（用于“显示后被关掉→1s 后自动退原生”兜底）
+static volatile LONG g_warmHostReady = 0;    // 已收到预热宿主的 WARM_HELLO，并把它的进程句柄接到 g_hProbe/g_dwProbePid
 
 // v36c 解锁期黑幕握手：只有在 CP 真正要展示自定义解锁界面（LaunchProbe）时才置位该命名事件，
 // 守卫据此判断“当前 Winlogon 桌面是锁屏/登录界面”而不是 Ctrl+Alt+Del 安全选项或 UAC 提权桌面。
@@ -368,12 +369,12 @@ static void LaunchProbe()
         LogCp(L"LaunchProbe: skipped (user chose native UI this lock session)");
         return;
     }
-    if (ProbeAlive())
+    if (ProbeAlive() && !InterlockedCompareExchange(&g_warmHostReady, 0, 0))
     {
         LogCp(L"LaunchProbe: probe already alive pid=%lu, reuse", g_dwProbePid);
         return;
     }
-    if (g_hProbe) { CloseHandle(g_hProbe); g_hProbe = nullptr; g_dwProbePid = 0; }
+    if (!ProbeAlive() && g_hProbe) { CloseHandle(g_hProbe); g_hProbe = nullptr; g_dwProbePid = 0; }
     wchar_t dllPath[MAX_PATH] = { 0 };
     GetModuleFileNameW(g_hInst, dllPath, MAX_PATH);
     std::wstring exe = dllPath;
@@ -392,6 +393,23 @@ static void LaunchProbe()
     LaunchCover();       // 先盖黑幕（若进程内黑幕不可用则用外部 phigr_cover.exe）
     UnlockCoverSignal(true);
 
+    // v38：优先接管守卫在开机/上次解锁后已经预热好的隐藏宿主。它已加载 CEF、资源、头像并画好首帧，
+    // 只需恢复渲染并确认账户头像，不再走 CreateProcess + 冷启动这条慢路径。
+    for (int i = 0; i < 40 && !InterlockedCompareExchange(&g_warmHostReady, 0, 0); ++i) Sleep(5);
+    if (InterlockedCompareExchange(&g_warmHostReady, 0, 0) && ProbeAlive())
+    {
+        std::wstring uname = g_userName.empty() ? ReadDefaultUserName() : g_userName;
+        InterlockedExchange(&g_warmHostReady, 0);
+        BridgeWriteLine(L"WARM_SHOW\t" + uname);
+        LogCp(L"LaunchProbe: CLAIM preloaded warm host pid=%lu user=%s (no CreateProcess, no cold CEF load)", g_dwProbePid, uname.c_str());
+        return;
+    }
+    if (InterlockedCompareExchange(&g_warmHostReady, 0, 0))
+    {
+        LogCp(L"LaunchProbe: stale warm hello (process not alive) -> clear and cold launch");
+        InterlockedExchange(&g_warmHostReady, 0);
+    }
+
     std::wstring root = GetInstallRootPath();
     std::wstring cef = root + L"\\cef\\phigr_ui.exe";
     std::wstring wv = dir + L"\\wv\\wvprobe.exe";
@@ -401,6 +419,8 @@ static void LaunchProbe()
         // CEF 离屏宿主（OSR + GDI 贴屏）：在 Winlogon 安全桌面承载 SaturnOS 登录界面
         exe = cef;
         cmd = L"\"" + exe + L"\" --sec=0 --url=" + LocalPathToFileUrl(root + L"\\merged_ui\\index.html") + L"?lite=1 --udf=C:\\ProgramData\\PhigrOSCP\\cef_udf5";
+        // 页面运行配置（分辨率 / 帧率 / 音乐与音效开关）：宿主读它设置 OSR 帧率并把原始 JSON 经 URL 交给页面
+        cmd += L" --config=\"" + root + L"\\merged_ui\\config.json\"";
         {
             // 把登录用户名传给宿主：宿主（SYSTEM）据此读取该用户的 Windows 账户头像显示到页面中央六边形。
             // 本机 Winlogon\DefaultUserName 可能没配（单账户磁贴登录）→ 优先用 SetUserArray 选中的 g_userName
@@ -956,6 +976,22 @@ static LRESULT CALLBACK BridgeWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 static void BridgeOnHostLine(const std::wstring& line)
 {
     LogCp(L"Bridge: <-host %s", RedactSensitiveForLog(line).c_str());
+    if (line.compare(0, 11, L"WARM_HELLO ") == 0)
+    {
+        DWORD pid = (DWORD)wcstoul(line.c_str() + 11, nullptr, 10);
+        HANDLE hp = pid ? OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid) : nullptr;
+        if (hp)
+        {
+            if (g_hProbe && g_hProbe != hp) CloseHandle(g_hProbe);
+            g_hProbe = hp;
+            g_dwProbePid = pid;
+            InterlockedExchange(&g_retryCount, 0);
+            InterlockedExchange(&g_warmHostReady, 1);
+            LogCp(L"Bridge: warm host pid=%lu connected and adopted (preloaded; waiting for CP claim)", pid);
+        }
+        else LogCp(L"Bridge: WARM_HELLO pid=%lu OpenProcess failed err=%lu -> cannot adopt", pid, GetLastError());
+        return;
+    }
     if (line == L"BYENATIVE")
     {
         // 用户在地图页点「返回」：宿主发来后自杀，本次锁屏不再拉起（直到 UnAdvise 复位；下次 Win+L/注销是新 LogonUI 进程）
@@ -1045,6 +1081,7 @@ static DWORD WINAPI BridgeThreadProc(LPVOID)
         CloseHandle(ev);
         DisconnectNamedPipe(h);
         CloseHandle(h);
+        InterlockedExchange(&g_warmHostReady, 0);
         LogCp(L"Bridge: host disconnected");
         Sleep(200);
     }
@@ -1446,4 +1483,3 @@ STDAPI DllUnregisterServer()
         L"SOFTWARE\\Classes\\CLSID\\{B7A3E1C2-9D4F-4E6A-A1B2-3C4D5E6F7081}");
     return S_OK;
 }
-

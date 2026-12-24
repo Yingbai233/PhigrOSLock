@@ -266,7 +266,7 @@
         /* BlackOverlay 的网格 Sprite 本身是白色，最终颜色由 Image 的 m_Color 曲线染色。
          * 曲线终点 (r 0.5, g 1, b 0, a 0.4) 在深色模糊背景上是偏黄的；用户在游戏内观察到
          * “网格颜色黑色似乎才是正确的”，所以这里按用户观察把网格做成黑色暗色细线。 */
-        filter:brightness(0) opacity(0.45);
+        /* 图源已是预染黑的同形蒙版，不再每帧跑 brightness 滤镜。 */
     }
     #detailsTriBox{
         position:absolute; left:50%; top:50%;
@@ -278,7 +278,7 @@
     #detailsTriImg{
         position:absolute; left:0; top:0;
         width:1393px; height:1146px;
-        filter:brightness(0);
+        /* 图源已是预染黑三角，避免整层滤镜重复栅格化。 */
     }
 
     /* ===== 简单提示（可删） ===== */
@@ -341,22 +341,25 @@
     #RPCNS_logo{
         position:absolute; left:960px; top:540px; width:581px; height:61px;
         margin-left:-290.5px; margin-top:-30.5px; transform-origin:50% 50%;
+        will-change:transform, opacity;
     }
     #RPCNS_logo img{ display:block; width:581px; height:61px; }
     #RPCNS_sideL,#RPCNS_sideR{
         position:absolute; top:0; left:0; width:286px; height:433px; transform-origin:50% 50%;
+        will-change:transform, opacity;
     }
     #RPCNS_sideL img,#RPCNS_sideR img{ display:block; width:286px; height:433px; }
     #RPCNS_powered{
         position:absolute; left:810px; top:940px; width:300px; height:40px;
         display:flex; align-items:center; justify-content:center;
         font-family:"SaturnHybridRegular","Source Han Sans CN",sans-serif; font-size:27px; letter-spacing:0.5px;
-        color:#fff; white-space:nowrap;
+        color:#fff; white-space:nowrap; will-change:opacity;
     }
-    #RPCNS_anim{ position:absolute; left:917px; top:1020px; width:85px; height:20px; opacity:0; }
+    /* 三条约42.5px宽的可见范围以舞台x=960为轴对称；容器本身不再带偏左的占位。 */
+    #RPCNS_anim{ position:absolute; left:938.75px; top:1020px; width:42.5px; height:20px; opacity:0; will-change:opacity; }
     #RPCNS_anim .rpcns-para{
         position:absolute; top:0; width:12.5px; height:10px; background:#fff;
-        transform:skewX(-20deg); transform-origin:50% 50%;
+        transform:skewX(-20deg); transform-origin:50% 50%; will-change:transform, opacity;
     }
 </style>
 </head>
@@ -479,16 +482,66 @@
 
 
 <!-- 贴图由 assets/resources.js 提供（tools/pack_assets.py 从 assets/ 打包成 data URI，双击 file:// 即可运行） -->
-<!-- bgm_data.js（15.5MB）不再同步加载：改为首屏显示后由底部 BGM IIFE 异步注入，避免拖慢锁屏首屏 -->
-<script src="assets/resources.js"></script>
-<script src="assets/anim_details.js"></script>
-<script src="assets/anim_open.js"></script>
+<!-- bgm_data.js（约 1.55MB 的 Opus base64）不再同步加载：改为首屏显示后由底部 BGM IIFE 异步注入，避免拖慢锁屏首屏 -->
+<script>
+if (/[?&]phigr_direct=1/.test(location.search)){
+    // 锁屏宿主：首屏直接解码安装目录里的 PNG，跳过 7.7MB base64 资源的加载/解析；
+    // 密码页用的两份动画曲线不参与首屏渲染，等首帧提交后再异步加载（不影响原动画）。
+    window.RPCN_DIRECT_ASSETS = {
+        bg: 'assets/Dome_BG.png',
+        back: 'assets/ui/back.png',
+        collectionLocked: 'assets/ui/collection_locked.png',
+        triangle: 'assets/TriangleRound.png',
+        noise: 'assets/NoiseForDomeBG.png',
+        user: 'assets/user.png',
+        collectionBorder: 'assets/ui/collection_locked_border.png'
+    };
+    var animLoading = null, animWaiters = [];
+    window.RPCN_loadPasswordAnimations = function(cb){
+        if (window.PASSWORD_ANIM_OPEN && window.PASSWORD_ANIM_DETAILS){
+            if (cb) cb(true);
+            return;
+        }
+        if (cb) animWaiters.push(cb);
+        if (animLoading) return;
+        animLoading = new Promise(function(resolve, reject){
+            var left = 2;
+            function done(){
+                if (--left === 0){
+                    if (window.PASSWORD_ANIM_OPEN && window.PASSWORD_ANIM_DETAILS) resolve();
+                    else reject(new Error('密码页动画数据未定义'));
+                }
+            }
+            ['assets/anim_details.js', 'assets/anim_open.js'].forEach(function(src){
+                var s = document.createElement('script');
+                s.src = src;
+                s.async = true;
+                s.onload = done;
+                s.onerror = function(){ reject(new Error('密码页动画数据加载失败: ' + src)); };
+                document.head.appendChild(s);
+            });
+        }).then(function(){
+            animLoading = null;
+            var ws = animWaiters.slice(); animWaiters = [];
+            for (var i = 0; i < ws.length; i++){ try { ws[i](true); } catch(e){ console.error(e); } }
+        }, function(err){
+            animLoading = null;
+            console.error('[anim] ' + (err && err.message ? err.message : err));
+            var ws = animWaiters.slice(); animWaiters = [];
+            for (var i = 0; i < ws.length; i++){ try { ws[i](false); } catch(e){} }
+        });
+    };
+} else {
+    document.write('<script src="assets/resources.js"><\/script>');
+    document.write('<script src="assets/anim_details.js"><\/script>');
+    document.write('<script src="assets/anim_open.js"><\/script>');
+}
+</script>
 <script>
 (function(){
     'use strict';
-
     /* ===================== 资源（assets/resources.js → window.RPCN_ASSETS） ===================== */
-    var ASSETS = window.RPCN_ASSETS || {};
+    var ASSETS = window.RPCN_DIRECT_ASSETS || window.RPCN_ASSETS || {};
     var errEl = document.getElementById('RPCN_err');
     function fail(msg){
         errEl.textContent = msg; errEl.classList.add('show');
@@ -496,26 +549,118 @@
 
     var stage = document.getElementById('RPCN_stage');
     var canvas = document.getElementById('RPCN_canvas');
+    /* ===================== 运行配置（merged_ui/config.json，UTF-8 JSON） =====================
+       resolution : "" → 自动识别屏幕/窗口实际像素；也可写 "1920x1080"（页面内部渲染画布，CSS 仍铺满窗口）
+       fps        : 主循环 / 宿主 OSR 目标帧率，1~500；默认 "auto" = 显示器最大刷新率（宿主用 Win32 枚举显示模式检测）
+       music      : false → 关闭循环 BGM（连 bgm_data.js 都不加载）
+       sfx        : false → 关闭密码界面全部音效
+       锁屏宿主启动时读取 config.json，并把原始 JSON 以 ?phigr_cfg=<urlencoded> 注入 URL；
+       普通浏览器预览没有该参数时，尝试读取同目录 config.json（http/https），失败则用默认配置。 */
+    var RPCN_MAX_FPS = 500;
+    var RPCN_DEFAULT_CONFIG = { resolution: '', fps: 'auto', music: true, sfx: true };
+    // 宿主检测到的显示器最大刷新率（仅当 fps 为自动时使用）。普通浏览器预览没有该参数，自动模式回退 60。
+    var RPCN_HOST_HZ = (function(){
+        var m = /[?&]phigr_hz=(\d+)/.exec(location.search);
+        var hz = m ? parseInt(m[1], 10) : 0;
+        return (isFinite(hz) && hz > 0 && hz <= 1000) ? hz : 0;
+    })();
+    var RPCN_CFG = (function(){
+        var raw = null, source = 'defaults';
+        var m = /[?&]phigr_cfg=([^&#]*)/.exec(location.search);
+        if (m){
+            try { raw = JSON.parse(decodeURIComponent(m[1])); source = 'host'; }
+            catch(e){ console.warn('[config] URL 中的 phigr_cfg 无法解析，改用默认配置: ' + (e && e.message)); }
+        }
+        if (!raw && (location.protocol === 'http:' || location.protocol === 'https:')){
+            try {
+                var xhr = new XMLHttpRequest();
+                xhr.open('GET', 'config.json', false);
+                xhr.send(null);
+                if (xhr.status === 200 || xhr.status === 0){
+                    raw = JSON.parse(String(xhr.responseText || '{}').replace(/^\uFEFF/, ''));
+                    source = 'config.json';
+                }
+            } catch(e){ console.warn('[config] 读取 config.json 失败，改用默认配置: ' + (e && e.message)); }
+        }
+        if (!raw || typeof raw !== 'object') raw = {};
+        function boolOf(v, def){
+            if (typeof v === 'boolean') return v;
+            if (v === 0 || v === 1) return !!v;
+            if (typeof v === 'string'){
+                var s = v.trim().toLowerCase();
+                if (s === 'true' || s === 'on' || s === '1' || s === 'yes') return true;
+                if (s === 'false' || s === 'off' || s === '0' || s === 'no') return false;
+            }
+            return def;
+        }
+        var res = null;
+        if (typeof raw.resolution === 'string'){
+            var rs = raw.resolution.trim();
+            if (rs !== '' && rs.toLowerCase() !== 'auto'){
+                var rm = /^(\d{3,5})\s*[xX×*]\s*(\d{3,5})$/.exec(rs);
+                if (rm){
+                    var rw = parseInt(rm[1], 10), rh = parseInt(rm[2], 10);
+                    if (rw >= 320 && rw <= 7680 && rh >= 180 && rh <= 4320){
+                        res = { width: rw, height: rh };
+                    } else {
+                        console.warn('[config] resolution 超出允许范围 320x180 ~ 7680x4320，已回退为自动：' + rs);
+                    }
+                } else {
+                    console.warn('[config] resolution 格式应为 "宽x高"（如 "1920x1080"）或留空自动，已回退为自动：' + rs);
+                }
+            }
+        }
+        // fps : "auto"/"max"/""/缺省 → 自动取显示器最大刷新率（宿主通过 phigr_hz 告诉页面）；正整数 → 显式指定
+        var rawFps = raw.fps;
+        var fpsAuto = (rawFps === undefined || rawFps === null ||
+                       (typeof rawFps === 'string' && /^\s*(auto|max)?\s*$/i.test(rawFps)));
+        var fps;
+        if (fpsAuto){
+            fps = RPCN_HOST_HZ || 60;
+        } else {
+            fps = parseInt(rawFps, 10);
+            if (!isFinite(fps) || fps <= 0){
+                console.warn('[config] fps 无效，已回退为自动（显示器最大刷新率）：' + rawFps);
+                fpsAuto = true;
+                fps = RPCN_HOST_HZ || 60;
+            }
+        }
+        var fpsClamped = Math.max(1, Math.min(RPCN_MAX_FPS, fps));
+        if (fpsClamped !== fps) console.warn('[config] fps 超出 1~' + RPCN_MAX_FPS + '，已限制为 ' + fpsClamped + '（原值 ' + rawFps + '）');
+        return {
+            resolution: res,                       // null = 自动识别
+            resolutionLabel: res ? (res.width + 'x' + res.height) : 'auto',
+            fps: fpsClamped,
+            fpsAuto: fpsAuto,                      // true = 跟随显示器最大刷新率（宿主为 phigr_hz）
+            hostHz: RPCN_HOST_HZ,                  // 宿主检测值；浏览器预览为 0
+            music: boolOf(raw.music, RPCN_DEFAULT_CONFIG.music),
+            sfx: boolOf(raw.sfx, RPCN_DEFAULT_CONFIG.sfx),
+            source: source
+        };
+    })();
+    window.RPCN_RUNTIME = RPCN_CFG;
+    console.log('[config] source=' + RPCN_CFG.source + ' resolution=' + RPCN_CFG.resolutionLabel + ' fps=' + RPCN_CFG.fps + ' music=' + RPCN_CFG.music + ' sfx=' + RPCN_CFG.sfx);
+
     /* 锁屏宿主的低配渲染模式（软件光栅，无 GPU）：CP 拉起宿主时 URL 固定带 ?lite=1。
-       - WebGL 画布 / 粒子画布 / 7680×4320 世界贴图都按 0.5 倍分辨率渲染，再由 CSS 拉满（软件光栅按像素算力 → 约 4 倍提速）；
+       - 分辨率由 config.json 的 resolution 决定：留空自动（软件光栅模式最高按 1920×1080 等比渲染），填 "宽x高" 则强制指定；
+         WebGL 画布与粒子画布都按内部渲染分辨率绘制，再由 CSS 铺满窗口；
        - 关掉 WebGL 抗锯齿（MSAA 在 SwiftShader 里等于成倍 fragment 开销）；
-       - 主循环节流：粒子 ≈30fps，鱼眼全屏着色器只在需要时（视差移动 / 填充漂移）重绘（移动 ≤15fps、静止 ≈4fps），空闲不再每帧烧 CPU；
+       - 主循环按 config.json 的 fps 节流：粒子/视差和移动中的鱼眼全屏着色器都跑满目标帧率（鼠标视差不再被压到目标帧率的一半）；仅在完全静止时降低到填充漂移重绘（≈4fps）；
        - 暗角改用 256² 预烘焙位图（CSS 径向渐变是逐帧逐像素算的）、去掉无用的 mask。 */
     var LITE = /[?&]lite=1/.test(location.search);
-    var LITE_RES = LITE ? 0.5 : 1;      // WebGL / fx 画布分辨率倍率
     var LITE_WORLD = 1;                 // 世界贴图保持 7680×4320 原分辨率（只上传一次；降到 0.5 后 SwiftShader 采样/ mipmap 异常，画面糊成一团，勿动）
     var glCtxOpts = { antialias: !LITE, alpha: false, premultipliedAlpha: false };
     var gl = canvas.getContext('webgl2', glCtxOpts)
           || canvas.getContext('webgl', glCtxOpts);
     if (!gl) { alert('您的浏览器不支持 WebGL'); return; }
     var isGL2 = (typeof WebGL2RenderingContext !== 'undefined') && (gl instanceof WebGL2RenderingContext);
-
     // 大世界层（4× 大小：穹顶底图 + 完美三角网格，一次性绘制）
     var worldCanvas = document.createElement('canvas');
     var WORLD_W = 7680, WORLD_H = 4320;   // 4 × (1920×1080) 逻辑世界（逻辑坐标恒定，贴图可按 LITE_WORLD 降采样）
-    worldCanvas.width = Math.round(WORLD_W * LITE_WORLD); worldCanvas.height = Math.round(WORLD_H * LITE_WORLD);
-    var worldCtx = worldCanvas.getContext('2d');
-
+    var WORLD_TEX_W = Math.round(WORLD_W * LITE_WORLD), WORLD_TEX_H = Math.round(WORLD_H * LITE_WORLD);
+    worldCanvas.width = 0; worldCanvas.height = 0;   // 上传纹理后才按需分配，上传完成立刻释放 CPU 侧大画布
+var worldCtx = worldCanvas.getContext('2d');
+if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
     var vignetteEl = document.getElementById('RPCN_vignette');
     var backLayer = document.getElementById('RPCN_backLayer');
 
@@ -525,6 +670,14 @@
     var imgTriangle = null;
     var imgUser = null;
     var imgUserInjected = null;   /* 锁屏宿主注入的真实 Windows 账户头像（data URI 解码后的 Image），优先于占位图 user.png */
+    /* 首帧就绪：宿主在页面启动时按需注入头像；页面等头像有了结论（真实图/无图/超时）再画世界，避免先画占位图再重画上传。 */
+    var RPCN_avatarWaiters = [], RPCN_avatarSettled = false, RPCN_avatarLoading = false, RPCN_avatarUri = null;
+    var RPCN_bootReady = false, RPCN_readySent = false;
+    function RPCN_finishAvatar(){
+        RPCN_avatarSettled = true; RPCN_avatarLoading = false;
+        var ws = RPCN_avatarWaiters; RPCN_avatarWaiters = [];
+        for (var i = 0; i < ws.length; i++){ try { ws[i](); } catch(e){} }
+    }
     var imgBorder = null;
     var fxCanvas = document.getElementById('RPCN_fxCanvas');
     var fxCtx = fxCanvas.getContext('2d');
@@ -572,8 +725,30 @@
         stage.style.height = cssH + 'px';
 
         dpr = Math.min(window.devicePixelRatio || 1, 2);
-        canvas.width = Math.max(1, Math.floor(cssW * dpr * LITE_RES));
-        canvas.height = Math.max(1, Math.floor(cssH * dpr * LITE_RES));
+        var renderW, renderH;
+        if (RPCN_CFG.resolution){
+            // 显式指定内部渲染分辨率（建议与屏幕同宽高比；CSS 仍把画布铺满整个窗口）
+            renderW = RPCN_CFG.resolution.width;
+            renderH = RPCN_CFG.resolution.height;
+        } else {
+            var natW = Math.max(1, Math.round(cssW * dpr));
+            var natH = Math.max(1, Math.round(cssH * dpr));
+            // 自动识别：先取窗口实际像素；软件渲染（lite）时若超过 1920×1080 则等比缩到 1920×1080 以内，兼顾清晰度与帧率
+            var autoScale = LITE ? Math.min(1, 1920 / natW, 1080 / natH) : 1;
+            renderW = Math.max(1, Math.round(natW * autoScale));
+            renderH = Math.max(1, Math.round(natH * autoScale));
+        }
+        // 不超过 WebGL 实现允许的视口上限（超限时等比缩小）
+        var maxDims = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+        if (maxDims && maxDims.length >= 2){
+            var limW = maxDims[0], limH = maxDims[1];
+            if (renderW > limW){ renderH = Math.max(1, Math.round(renderH * limW / renderW)); renderW = limW; }
+            if (renderH > limH){ renderW = Math.max(1, Math.round(renderW * limH / renderH)); renderH = limH; }
+        }
+        renderW = Math.max(1, Math.round(renderW));
+        renderH = Math.max(1, Math.round(renderH));
+        canvas.width = renderW;
+        canvas.height = renderH;
         stageW = canvas.width;
         stageH = canvas.height;
         fxCanvas.width = stageW;
@@ -862,14 +1037,12 @@
     function drawWorld(){
         var ctx = worldCtx;
         var w = WORLD_W, h = WORLD_H;
+        if (worldCanvas.width !== WORLD_TEX_W || worldCanvas.height !== WORLD_TEX_H){
+            worldCanvas.width = WORLD_TEX_W; worldCanvas.height = WORLD_TEX_H;
+        }
         ctx.setTransform(LITE_WORLD, 0, 0, LITE_WORLD, 0, 0);   // 世界逻辑坐标 → 贴图像素（LITE 下贴图 0.5 倍）
         ctx.clearRect(0, 0, w, h);
-        if (bgImage){
-            drawImageCover(ctx, bgImage, 0, 0, w, h);
-        } else {
-            ctx.fillStyle = '#0b0d12';
-            ctx.fillRect(0, 0, w, h);
-        }
+        if (bgImage) drawImageCover(ctx, bgImage, 0, 0, w, h);
         var gm = gridMetrics();
         ctx.save();
         ctx.translate(gm.dx, 0);                         // 让 (3840,1080) 成为网格六边形中心
@@ -989,6 +1162,7 @@
             gl.bindTexture(gl.TEXTURE_2D, glTexWorld);
             gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
             gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, worldCanvas);
+            gl.finish();
             if (isGL2 && !LITE){
                 gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
                 gl.generateMipmap(gl.TEXTURE_2D);
@@ -998,6 +1172,9 @@
             }
             glHasWorld = true;
             needWorldUpdate = false;
+            // 纹理已在显存/软件 GPU 进程中；CPU 侧的 7680×4320 位图约 126.6 MiB，只在头像变更时重建，
+            // 不留常驻副本。下次 needWorldUpdate 时 drawWorld 会重新按需分配。
+            worldCanvas.width = 0; worldCanvas.height = 0;
         }
 
         gl.clearColor(0, 0, 0, 0);
@@ -1026,6 +1203,10 @@
             gl.bindTexture(gl.TEXTURE_2D, glTexWorld);
             gl.uniform1i(glU.texWorld, 0);
             gl.drawArrays(gl.TRIANGLES, 0, 6);
+        }
+        if (RPCN_bootReady && !RPCN_readySent){
+            RPCN_readySent = true;
+            console.log('PHIGR_INTERNAL ready');
         }
     }
 
@@ -1104,9 +1285,14 @@
     }
     var lastFrameT = 0;
     var liteLastFxT = 0, liteLastGlT = 0, liteLastCamX = 0, liteLastCamY = 0;
-    var LITE_FX_MS = 33;         // 粒子/视差节拍 ≈30fps
-    var LITE_GL_MOVE_MS = 66;    // 视差移动 / 显式请求时全屏着色器的重绘上限 ≈15fps
+    var TARGET_FPS = RPCN_CFG.fps;
+    var FRAME_MS = 1000 / TARGET_FPS;
+    var PACE_TOL = 0.75;         // 实际到达时刻 ≥ 目标间隔×0.75 就算一帧（吸收 CEF rAF 33.3ms vs 33ms 的抖动，避免对半掉帧）
+    var LITE_FX_MS = FRAME_MS;   // 粒子/视差按目标帧率
+    var LITE_GL_MOVE_MS = FRAME_MS;       // 鼠标移动/显式重绘时，鱼眼全屏着色器跟随目标帧率（不再压到目标帧率一半，否则鼠标视差只有 15fps@30）
     var LITE_GL_IDLE_MS = 260;   // 静止时只为“填充漂移”刷新，≈4fps
+    var STATS_ON = /[?&]stats=1/.test(location.search);
+    var statFrames = 0, statStart = 0;
     /* 网格内部填充呼吸时间：默认真实时间（噪声以 0.05×0.5 的慢速漂移）；调试可用 ?fillT=秒 冻结 */
     var fillStart = performance.now();
     var FILL_FIXED = null;
@@ -1119,27 +1305,38 @@
         return (performance.now() - fillStart) / 1000;
     }
     function tick(now){
+        if (window.RPCN_SUSPEND_BG) return;
         requestAnimationFrame(tick);
         if (!LITE){
+            if (lastFrameT && now - lastFrameT < FRAME_MS * PACE_TOL) return;
             var dt0 = (lastFrameT && now > lastFrameT) ? Math.min(0.05, (now - lastFrameT) / 1000) : 0;
             lastFrameT = now;
             applyParallax(dt0);
             drawParticles(dt0);
             RPCN_doRender();          // 世界贴图只在 needWorldUpdate 时重绘/上传，其余帧只重画全屏四边形
-            return;
+        } else {
+            /* ---- LITE（锁屏宿主软件渲染）：按配置帧率节流主循环 ---- */
+            if (liteLastFxT && now - liteLastFxT < LITE_FX_MS * PACE_TOL) return;
+            var dt = liteLastFxT && now > liteLastFxT ? Math.min(0.1, (now - liteLastFxT) / 1000) : 0;
+            liteLastFxT = now;
+            applyParallax(dt);
+            drawParticles(dt);
+            var moved = Math.abs(cam.x - liteLastCamX) > 0.05 || Math.abs(cam.y - liteLastCamY) > 0.05;
+            var sinceGl = now - liteLastGlT;
+            if ((glDirty || moved) && (!liteLastGlT || sinceGl >= LITE_GL_MOVE_MS * PACE_TOL)){
+                RPCN_doRender(); liteLastGlT = now; liteLastCamX = cam.x; liteLastCamY = cam.y; glDirty = false;
+            } else if (!liteLastGlT || sinceGl >= LITE_GL_IDLE_MS){
+                RPCN_doRender(); liteLastGlT = now; liteLastCamX = cam.x; liteLastCamY = cam.y; glDirty = false;
+            }
         }
-        /* ---- LITE（锁屏宿主软件渲染）：节流主循环 ---- */
-        if (liteLastFxT && now - liteLastFxT < LITE_FX_MS) return;
-        var dt = liteLastFxT && now > liteLastFxT ? Math.min(0.1, (now - liteLastFxT) / 1000) : 0;
-        liteLastFxT = now;
-        applyParallax(dt);
-        drawParticles(dt);
-        var moved = Math.abs(cam.x - liteLastCamX) > 0.05 || Math.abs(cam.y - liteLastCamY) > 0.05;
-        var sinceGl = now - liteLastGlT;
-        if ((glDirty || moved) && (!liteLastGlT || sinceGl >= LITE_GL_MOVE_MS)){
-            RPCN_doRender(); liteLastGlT = now; liteLastCamX = cam.x; liteLastCamY = cam.y; glDirty = false;
-        } else if (!liteLastGlT || sinceGl >= LITE_GL_IDLE_MS){
-            RPCN_doRender(); liteLastGlT = now; liteLastCamX = cam.x; liteLastCamY = cam.y; glDirty = false;
+        /* 可选性能统计：URL 追加 &stats=1，宿主模式会写进 cefhost.log 的 [console] [perf] 行 */
+        if (STATS_ON){
+            if (!statStart){ statStart = now; statFrames = 0; }
+            statFrames++;
+            if (now - statStart >= 2000){
+                console.log('[perf] ' + (statFrames * 1000 / (now - statStart)).toFixed(1) + ' fps | render ' + stageW + 'x' + stageH + ' | css ' + cssW + 'x' + cssH + ' | target ' + TARGET_FPS);
+                statStart = now; statFrames = 0;
+            }
         }
     }
 
@@ -1250,7 +1447,7 @@
             fail('缺少 assets/resources.js 或其中资源不完整。\n请在 chapter9_bg 目录执行：python tools/pack_assets.py');
             return;
         }
-        Promise.all([
+        var allAssets = Promise.all([
             loadDataUri(ASSETS.bg),
             loadDataUri(ASSETS.back),
             ASSETS.collectionLocked ? loadDataUri(ASSETS.collectionLocked) : Promise.resolve(null),
@@ -1258,7 +1455,22 @@
             ASSETS.noise ? loadDataUri(ASSETS.noise) : Promise.resolve(null),
             ASSETS.user ? loadDataUri(ASSETS.user) : Promise.resolve(null),
             ASSETS.collectionBorder ? loadDataUri(ASSETS.collectionBorder) : Promise.resolve(null)
-        ]).then(function(arr){
+        ]);
+        var avatarWaiter;
+        // direct 模式只由锁屏宿主添加；即使异步注入的 PhigrHost 对象还没就绪，也要主动要头像，
+        // 否则会先画占位图，等 OnLoadEnd 注入真头像后再重画一次。
+        if ((window.PhigrHost || /[?&]phigr_direct=1/.test(location.search)) && !RPCN_avatarSettled){
+            avatarWaiter = new Promise(function(resolve){ RPCN_avatarWaiters.push(resolve); });
+            console.log('PHIGR_INTERNAL avatar-request');
+            // 宿主没有响应（例如旧宿主）时不让首屏永久卡住：超时后用占位图先显示。
+            setTimeout(function(){ if (!RPCN_avatarSettled){ console.log('[avatar] host reply timeout, using placeholder'); RPCN_finishAvatar(); } }, 600);
+        } else {
+            avatarWaiter = Promise.resolve();
+        }
+        // 等页面用到的本地字体就绪再出首帧，避免先显示回退字体、随后文字跳动。
+        var fontsReady = (document.fonts && document.fonts.ready) ? document.fonts.ready : Promise.resolve();
+        Promise.all([allAssets, fontsReady, avatarWaiter]).then(function(res){
+            var arr = res[0];
             bgImage = arr[0];
             var backImg = arr[1];
             imgCollectionLocked = arr[2];
@@ -1275,6 +1487,7 @@
             backCtx.drawImage(backImg, 0, 0);
             backPixels = backCtx.getImageData(0, 0, backCanvas.width, backCanvas.height).data;
 
+            RPCN_bootReady = true;
             needWorldUpdate = true;
             RPCN_requestRender();
         }).catch(function(err){
@@ -1285,15 +1498,31 @@
     // 锁屏宿主注入的真实 Windows 账户头像（data URI）：替换中央六边形里的占位图并重绘世界画布。
     // 宿主每次拉起页面（每次锁屏/开机）以及解锁后恢复时都会重新读取当前用户的账户头像再调用这里，头像改了自动跟着变。
     window.RPCN_setUserPicture = function(uri){
-        if (!uri) return;
-        loadDataUri(uri).then(function(img){
+        var s = (uri === undefined || uri === null) ? '' : String(uri);
+        if (s === (RPCN_avatarUri || '') && (RPCN_avatarSettled || RPCN_avatarLoading)){
+            // 锁屏宿主唤醒预热页时会再次确认头像。内容没变就不解码、不重画，只确认当前帧已包含它。
+            if (RPCN_bootReady && RPCN_readySent) console.log('PHIGR_INTERNAL ready');
+            return;
+        }
+        RPCN_avatarUri = s;
+        RPCN_avatarSettled = false;
+        if (!s) { RPCN_finishAvatar(); return; }
+        if (RPCN_bootReady && RPCN_readySent){
+            // 换账户/换头像后要整张重画世界画布；告诉宿主这一帧先别显示，等新帧完成。
+            RPCN_readySent = false;
+            console.log('PHIGR_INTERNAL ready-pending');
+        }
+        RPCN_avatarLoading = true;
+        loadDataUri(s).then(function(img){
             imgUserInjected = img;
             imgUser = img;
             needWorldUpdate = true;
             RPCN_requestRender();
             console.log('[Event] UserPictureUpdated ' + img.width + 'x' + img.height);
+            RPCN_finishAvatar();
         }).catch(function(err){
             console.log('[userpic] load failed: ' + (err && err.message ? err.message : err));
+            RPCN_finishAvatar();
         });
     };
     // 控制台调试：RPCN_CAM（实时相机对象） / RPCN_camInfo()（格式化输出）
@@ -1324,6 +1553,7 @@
 <script>
 (function(){
     'use strict';
+    var RUNTIME = window.RPCN_RUNTIME || {};
 
     /* ================= 常量 ================= */
     var REF_W = 1920, REF_H = 1080, MATCH = 0.6;   // CanvasScaler: ScaleWithScreenSize, 1920x1080, match 0.6
@@ -1331,6 +1561,17 @@
     var DUR = OPEN ? OPEN.duration : 2.3333333;    // InputPasswordOpen clip: stopTime 2.333333
     var DETAILS = window.PASSWORD_ANIM_DETAILS || null;
     var DDUR = DETAILS ? DETAILS.duration : 1.3;   // DetailsBGCanvasOpen clip: stopTime 1.3
+    function syncAnimationData(ok){
+        if (ok === false) return;
+        OPEN = window.PASSWORD_ANIM_OPEN || null;
+        DUR = OPEN ? OPEN.duration : 2.3333333;
+        DETAILS = window.PASSWORD_ANIM_DETAILS || null;
+        DDUR = DETAILS ? DETAILS.duration : 1.3;
+    }
+    if (window.RPCN_loadPasswordAnimations && (!OPEN || !DETAILS)){
+        // 首帧渲染期间并行读取这两份小文件；回调只更新数据，不会阻塞首屏显示。
+        window.RPCN_loadPasswordAnimations(syncAnimationData);
+    }
     var Q = location.search;
     var INSTANT = /[?&]instant=1/.test(Q);
     var FREEZE_OPEN_T = (function(){ var m = /[?&]t=([-0-9.]+)/.exec(Q); return m ? parseFloat(m[1]) : null; })();
@@ -1404,6 +1645,7 @@
     var audioBlocked = false, pendingOpenSound = false;
 
     function playSfx(a, kind){
+        if (RUNTIME.sfx === false){ if (kind === 'open') pendingOpenSound = false; return; }
         /* 宿主模式把音效播放结果写到 console（宿主日志里是 [console] [sfx] ...），用来确认声音组件是否真的在出声 */
         var tag = kind || (a === audio.wrong ? 'wrong' : a === audio.correct ? 'correct' : a === audio.exit ? 'exit' : a === audio.open ? 'open' : 'sfx');
         try {
@@ -1654,24 +1896,29 @@
 
     /* ================= 开启动画（InputPasswordOpen，2.333s） ================= */
     var openAnimId = null, openAnimStart = 0, openFrozen = null;
+    /* 未变化的样式重复写入也会标脏；只在值真正变化时赋值，动画曲线与时长不变。 */
+    function setCachedStyle(el, prop, value){
+        if (!el) return;
+        var c = el.__rpcStyle || (el.__rpcStyle = {});
+        if (c[prop] === value) return;
+        c[prop] = value;
+        el.style[prop] = value;
+    }
 
     function setOpenState(t){
         t = Math.max(0, t);
         var rootA = clamp01(evalStreamed('rootAlpha', t));
         var hdrA  = clamp01(evalStreamed('headerAlpha', t));
         var inpA  = clamp01(evalStreamed('inputAlpha', t));
-        els.root.style.opacity = rootA;
-        els.header.style.opacity = hdrA;
-        els.inputRow.style.opacity = inpA;
+        setCachedStyle(els.root, 'opacity', String(rootA));
+        setCachedStyle(els.header, 'opacity', String(hdrA));
+        setCachedStyle(els.inputRow, 'opacity', String(inpA));
 
         var sx = evalStreamed('titleScaleX', t);
         var sy = evalStreamed('titleScaleY', t);
-        els.titleImg.style.transform = 'scale(' + sx + ',' + sy + ')';
+        setCachedStyle(els.titleImg, 'transform', 'scale(' + sx + ',' + sy + ')');
 
-        /* BG/Image m_Color.r : 0.1 -> 1 */
-        var r = clamp01(evalStreamed('bgImageColorR', t));
-        if (els.bgMatrix) els.bgMatrix.setAttribute('values',
-            r + ' 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0');
+        /* 旧 #bg 图片层已停用；不再修改未参与绘制的 SVG 滤镜。 */
 
         /* BG/Image 的 RectMask2D（InputPasswordOpen 中只有 padding，没有 scale）：
          * 曲线值 0.417s 起：padW(top) 390→-400、padX(left) 400→0、padZ(right) 400→0、padY(bottom) 320→0。
@@ -1702,8 +1949,8 @@
         var hidden = Math.max(0, padW) / kDet;
         if (hidden > bgElemH) hidden = bgElemH;
         if (!isFinite(hidden)) hidden = 0;
-        els.bgUnderGrid.style.top = bgBaseY + 'px';
-        els.bgUnderGrid.style.height = bgElemH + 'px';
+        setCachedStyle(els.bgUnderGrid, 'top', bgBaseY + 'px');
+        setCachedStyle(els.bgUnderGrid, 'height', bgElemH + 'px');
         /* 方向：BG 从最上面往下展开 —— 这意味着露出区域从顶部开始、随时间向下扩：
          * 透明部分在底部，实心部分在顶部。
          * 底部裁掉 hidden 高度（元素底部透明端点 = bgElemH - hidden），
@@ -1718,37 +1965,37 @@
             'rgba(0,0,0,1) ' + fadeStart.toFixed(1) + 'px, ' +
             'rgba(0,0,0,0) ' + visibleBottom.toFixed(1) + 'px, ' +
             'rgba(0,0,0,0) ' + bgElemH.toFixed(1) + 'px)';
-        els.bgUnderGrid.style.maskImage = bgMask;
-        els.bgUnderGrid.style.webkitMaskImage = bgMask;
-        els.bgUnderGrid.style.maskSize = '100% 100%';
-        els.bgUnderGrid.style.webkitMaskSize = '100% 100%';
-        els.bgUnderGrid.style.maskRepeat = 'no-repeat';
-        els.bgUnderGrid.style.webkitMaskRepeat = 'no-repeat';
-        els.bgUnderGrid.style.clipPath = 'none';
-        els.bgUnderGrid.style.webkitClipPath = 'none';
+        setCachedStyle(els.bgUnderGrid, 'maskImage', bgMask);
+        setCachedStyle(els.bgUnderGrid, 'webkitMaskImage', bgMask);
+        setCachedStyle(els.bgUnderGrid, 'maskSize', '100% 100%');
+        setCachedStyle(els.bgUnderGrid, 'webkitMaskSize', '100% 100%');
+        setCachedStyle(els.bgUnderGrid, 'maskRepeat', 'no-repeat');
+        setCachedStyle(els.bgUnderGrid, 'webkitMaskRepeat', 'no-repeat');
+        setCachedStyle(els.bgUnderGrid, 'clipPath', 'none');
+        setCachedStyle(els.bgUnderGrid, 'webkitClipPath', 'none');
 
         /* 层序（用户确认）：InputPasswordBG 在绿色网格之下。rootAlpha 曲线为 0→1 阶跃；
          * 保留原曲线时序，只让 BG 跟随 rootAlpha（=打开后立刻可见，在网格之下）。 */
-        els.bgUnderGrid.style.opacity = clamp01(evalStreamed('rootAlpha', t));
+        setCachedStyle(els.bgUnderGrid, 'opacity', String(clamp01(evalStreamed('rootAlpha', t))));
 
         /* Side m_SizeDelta.x : 1535 -> 1035（保持居中，L/R 跟随） */
         var sideW = evalStreamed('sideWidth', t);
         var hdrW = layoutInfo.rHeader ? layoutInfo.rHeader.w : 100;
-        els.side.style.width = sideW + 'px';
-        els.side.style.left = ((hdrW - sideW) / 2) + 'px';
-        els.sideL.style.left = '-298px';
-        els.sideR.style.left = (sideW - 298) + 'px';
+        setCachedStyle(els.side, 'width', sideW + 'px');
+        setCachedStyle(els.side, 'left', ((hdrW - sideW) / 2) + 'px');
+        setCachedStyle(els.sideL, 'left', '-298px');
+        setCachedStyle(els.sideR, 'left', (sideW - 298) + 'px');
 
         /* Header m_AnchoredPosition.y : -108.5 -> 17.5 */
         var hy = evalStreamed('headerY', t);
         if (layoutInfo.rHeader){
-            els.header.style.top = (layoutInfo.rHeader.y + (17.5 - hy)) + 'px';
+            setCachedStyle(els.header, 'top', (layoutInfo.rHeader.y + (17.5 - hy)) + 'px');
         }
 
         /* Input m_AnchoredPosition.y : -431 -> -267 */
         var iy = evalStreamed('inputY', t);
         if (layoutInfo.rInput){
-            els.inputRow.style.top = (layoutInfo.rInput.y + (-267 - iy)) + 'px';
+            setCachedStyle(els.inputRow, 'top', (layoutInfo.rInput.y + (-267 - iy)) + 'px');
         }
     }
 
@@ -1782,12 +2029,12 @@
     function setDetailsState(t){
         t = Math.max(0, t);
         var sx = evalDetails('triScaleX', t), sy = evalDetails('triScaleY', t);
-        els.detailsTri.style.transform = 'scale(' + sx + ',' + sy + ')';
+        setCachedStyle(els.detailsTri, 'transform', 'scale(' + sx + ',' + sy + ')');
         sx = evalDetails('gridScaleX', t); sy = evalDetails('gridScaleY', t);
-        els.detailsGrid.style.transform = 'scale(' + sx + ',' + sy + ')';
+        setCachedStyle(els.detailsGrid, 'transform', 'scale(' + sx + ',' + sy + ')');
 
         /* BG (TranslucentImage) 的 m_Color.a：0 -> 1 */
-        els.detailsBlur.style.opacity = clamp01(evalDetails('bgAlpha', t));
+        setCachedStyle(els.detailsBlur, 'opacity', String(clamp01(evalDetails('bgAlpha', t))));
 
         /* 两个 RectMask2D 的 padding.y 都是 790 -> -260。
          * Unity 的 Vector4 padding 中 y 同时作用在 top/bottom（成对），所以 |790| 时只露出中间
@@ -1806,8 +2053,8 @@
                 /* 黑色三角：从顶部到中线（50%）以上为实心，之后 1/8 屏高渐隐 */
                 var tBot = 50 - 12.5;
                 var grad2 = 'linear-gradient(to bottom, rgba(0,0,0,1) 0%, rgba(0,0,0,1) ' + tBot.toFixed(2) + '%, rgba(0,0,0,0) 50%, rgba(0,0,0,0) 100%)';
-                el.style.webkitMaskImage = grad2;
-                el.style.maskImage = grad2;
+                setCachedStyle(el, 'webkitMaskImage', grad2);
+                setCachedStyle(el, 'maskImage', grad2);
                 return;
             }
             /* 网格：顶部从 edge+12.5 实心开始（早期 edge 大 = 只在中间条带），下半屏实心，
@@ -1815,8 +2062,8 @@
             var gTopEnd = Math.min(50, Math.max(12.5, edge + 12.5));
             var grad = 'linear-gradient(to bottom, rgba(0,0,0,0) 0%, rgba(0,0,0,1) ' + gTopEnd.toFixed(2) + '%, ' +
                        'rgba(0,0,0,1) 80%, rgba(0,0,0,0) 100%)';
-            el.style.webkitMaskImage = grad;
-            el.style.maskImage = grad;
+            setCachedStyle(el, 'webkitMaskImage', grad);
+            setCachedStyle(el, 'maskImage', grad);
         }
         applyMask(els.detailsTri, evalDetails('triPadBottom', t), true);
         applyMask(els.detailsGrid, evalDetails('gridPadTop', t), false);
@@ -1825,10 +2072,11 @@
          * 用户观察：最终网格“颜色黑色才是正确的”，所以这里不再用颜色矩阵把它染黄，
          * 而是把网格作为暗色/黑色细线叠加（opacity 仍跟 a 曲线走，让网格出现时刻与曲线一致）。 */
         var a = clamp01(evalDetails('gridColorA', t));
-        els.detailsGridImg.style.opacity = (0.45 * a / 0.4).toFixed(3);
+        /* 原滤镜 opacity(.45) × 内联 opacity(.45×a/.4) 合并，保持最终亮度不变。 */
+        setCachedStyle(els.detailsGridImg, 'opacity', (0.2025 * a / 0.4).toFixed(4));
         /* 红色叠加层：随 BG alpha 一起出现（Open 的 0.3s 后渐显） */
         var ro = document.getElementById('redOverlay');
-        if (ro){ ro.style.opacity = (0.16 * clamp01(evalDetails('bgAlpha', t))).toFixed(3); }
+        if (ro){ setCachedStyle(ro, 'opacity', (0.16 * clamp01(evalDetails('bgAlpha', t))).toFixed(3)); }
     }
     function cancelDetailsAnim(){
         if (detailsAnimId){ cancelAnimationFrame(detailsAnimId); detailsAnimId = null; }
@@ -1893,6 +2141,9 @@
        三者默认 transform-origin 都是各自元素中心=屏幕中心；都用独立的 CSS `scale` 属性（与原有 transform 叠加，
        不覆盖 #stage 的适配缩放）。传空字符串=复位。 */
     function pwSetWrongPunch(scTxt){
+        /* v39：锁屏宿主在 WM_PAINT 中用 GDI 对最终帧做缩放脉冲，页面只保留红幕淡出，
+           避免逐帧缩放三个整屏 CSS 图层引发全屏重栅格。 */
+        if (window.PhigrHost) return;
         var sl = els.screenLayer;
         var bs = document.getElementById('RPCN_stage');
         var tl = document.getElementById('RPCN_topLayer');
@@ -1915,8 +2166,20 @@
     }
 
     var pwOpen = false;
+    var rpcWarmTimer = null, rpcWarmPending = false;
     var PW_ONLY = /[?&]pw=1/.test(location.search);  /* 锁屏直入密码页模式（无主界面） */
-    function openPanel(){
+    function openPanel(silent){
+        if ((!OPEN || !DETAILS) && window.RPCN_loadPasswordAnimations){
+            // 极快点击时动画数据可能还在读取：读完再按原动画打开，不省略、不修改任何一帧效果。
+            if (!window.__rpcAnimWait){
+                window.__rpcAnimWait = true;
+                window.RPCN_loadPasswordAnimations(function(ok){
+                    window.__rpcAnimWait = false;
+                    if (ok){ syncAnimationData(true); if (!pwOpen) openPanel(); }
+                });
+            }
+            return;
+        }
         clearCloseTimers();
         pwOpen = true;
         els.stage.classList.add('pw-open');
@@ -1928,9 +2191,11 @@
         els.passInput.value = '';
 
         /* Open(): 输入密码音效；循环 BGM 由背景层持有，这里只对其加低频滤波 */
-        pendingOpenSound = true;
-        playSfx(audio.open, 'open');
-        if (window.RPCN_Audio) window.RPCN_Audio.setLowpass(true);
+        if (!silent){
+            pendingOpenSound = true;
+            playSfx(audio.open, 'open');
+            if (window.RPCN_Audio) window.RPCN_Audio.setLowpass(true);
+        }
 
         if (FREEZE_OPEN_T !== null){
             openFrozen = FREEZE_OPEN_T;
@@ -1987,6 +2252,46 @@
     }
     window.RPCN_Password = { isOpen: function(){ return pwOpen; }, open: openPanel, exit: exitPassword, hostWrong: hostWrong, hostAccept: hostAccept };
 
+    /* 后台预热：在隐藏窗口里完整预演一次打开动画，让 Blink/Skia 建好遮罩、图层和字体栅格。
+       不发声、不碰BGM滤波；结束后立刻复位。用户此时按锁屏可由宿主取消并正常打开。 */
+    function warmupCancel(){
+        rpcWarmPending = false;
+        if (rpcWarmTimer){ clearTimeout(rpcWarmTimer); rpcWarmTimer = null; }
+        if (!pwOpen) return;
+        cancelOpenAnim();
+        cancelDetailsAnim();
+        resetWrongVisual();
+        els.detailsBg.style.transition = 'none';
+        els.detailsBg.style.opacity = '0';
+        var ro = document.getElementById('redOverlay');
+        if (ro){ ro.style.transition = 'none'; ro.style.opacity = '0'; }
+        els.root.classList.remove('open');
+        els.root.style.transition = 'none';
+        els.root.style.opacity = '0';
+        els.passInput.blur();
+        pwOpen = false;
+        els.stage.classList.remove('pw-open');
+    }
+    function warmupStart(){
+        if (pwOpen || rpcWarmTimer || rpcWarmPending) return;
+        if ((!OPEN || !DETAILS) && window.RPCN_loadPasswordAnimations){
+            rpcWarmPending = true;
+            window.RPCN_loadPasswordAnimations(function(ok){
+                if (!rpcWarmPending) return;
+                rpcWarmPending = false;
+                if (ok){ syncAnimationData(true); warmupStart(); }
+            });
+            return;
+        }
+        openPanel(true);
+        if (!pwOpen) return;
+        rpcWarmTimer = setTimeout(function(){
+            warmupCancel();
+            console.log('PHIGR_INTERNAL warmup-done');
+        }, 2600);
+    }
+    window.RPCN_Warmup = { start: warmupStart, cancel: warmupCancel };
+
     /* ================= Wrong password ================= */
     var wrongAnimId = null, wrongAnimStart = 0, wrongTimers = [];
     var wrongPrevT = 0;   /* 当前错误动画已推进到的归一化时间 0..1（tickWrong 用） */
@@ -1996,6 +2301,10 @@
 
     function setWrongState(t){
         t = Math.max(0, t);
+        /* 锁屏宿主：红色滤镜和整屏缩放都由宿主在最终画面（WM_PAINT）上完成。
+           这里不能再逐帧改 opacity / scale / SVG filter，否则 CEF 软件合成会重绘整页，真机错误动画会掉到约一半帧率。 */
+        if (window.PhigrHost) return;
+
         /* RedBG Image Fade：TweenInfo 1395 先置 alpha=0.6，TweenInfo 1394 在 1s 内按曲线淡出到 0 */
         var p = clamp01(t / 1.0);
         var cv = clamp01(evalWeighted(RED_FADE_KEYS, p));
@@ -2004,17 +2313,6 @@
         /* WrongPasswordOptics：fov = 110 -> 0（1s，wrongPasswordOpticsCurve） */
         var ov = clamp01(evalWeighted(OPTICS_KEYS, p));
         var fov = Math.max(0, 110 * (1 - ov));
-
-        /* 锁屏宿主（CEF 软件渲染）：原版 WrongPasswordOptics 是全屏鱼眼后处理 fov=110→0，曲线起始最陡
-           （峰值瞬间到位，~0.2s 已回落 80%），没有横向位移/旋转。软件渲染做不了逐像素鱼眼，
-           这里用同一条曲线驱动整屏“放大冲一下再回落”的脉冲（1.0→1.07→1.0，只放大不缩小，无露边）；
-           红色闪烁由 #redbg 负责。 */
-        if (window.PhigrHost){
-            /* 峰值 fov=110 → 放大 7%（1.07），按原曲线回落到 1；只放大不缩小，画面四周不会露底/露红边 */
-            var scTxt = (fov > 0.05) ? (1 + 0.07 * (fov / 110)).toFixed(4) : '';
-            pwSetWrongPunch(scTxt);
-            return;
-        }
 
         /* 浏览器（GPU）下：用 SVG 径向位移近似鱼眼 FOV 后处理 */
         var scalePx = fov * 0.85;
@@ -2065,10 +2363,6 @@
         els.redbg.style.opacity = '0';
         pwSetOpticsFilter(false);
         if (els.opticsDisp) els.opticsDisp.setAttribute('scale', '0');
-        if (window.PhigrHost){
-            /* 软件渲染：先把放大脉冲复位到峰值（fov=110 → scale 1.07），随后由 setWrongState 按原曲线逐帧收回 */
-            pwSetWrongPunch('1.0700');
-        }
         /* Submit 异步解密失败 → OnWrongPassword：先播放错误音，0.1s 后执行 b__4 */
         var startAt = performance.now() + WRONG_DELAY * 1000 + 1;
         wrongTimers.push(setTimeout(function(){ startWrongEffects(startAt); }, WRONG_DELAY * 1000));
@@ -2191,8 +2485,10 @@
     var blackout = document.getElementById('RPCN_blackout');
     var stage = document.getElementById('RPCN_stage');
     var accepting = false, menuBlack = false;
+    var RUNTIME = window.RPCN_RUNTIME || {};
 
     function playTap(){
+        if (RUNTIME.sfx === false) return;
         try {
             var a = document.getElementById('audioTap');
             a.currentTime = 0;
@@ -2211,6 +2507,7 @@
     var spPowered = document.getElementById('RPCNS_powered');
     var spAnim = document.getElementById('RPCNS_anim');
     var spParas = spAnim ? spAnim.querySelectorAll('.rpcns-para') : [];
+    var bootSplashEnabled = true;
     var SP = { entry0: 0.05, entryDur: 0.66, animIn: 0.35, paraSpeed: 6.0 };
     function spClamp01(x){ return x < 0 ? 0 : (x > 1 ? 1 : x); }
     function spEaseOutQuart(t){ t = spClamp01(t); return 1 - Math.pow(1 - t, 4); }
@@ -2218,38 +2515,66 @@
         var s = Math.min(window.innerWidth / 1920, window.innerHeight / 1080);
         spStage.style.transform = 'scale(' + s + ')';
     }
+    function spSet(el, prop, value){
+        var cache = el.__spCache || (el.__spCache = {});
+        if (cache[prop] !== value) { cache[prop] = value; el.style[prop] = value; }
+    }
     function spRender(t){
         var kEntry = spEaseOutQuart((t - SP.entry0) / SP.entryDur);
-        spLogo.style.opacity = spClamp01((t - SP.entry0) / 0.12);
-        spLogo.style.transform = 'scale(' + (0.7 * kEntry) + ')';
+        spSet(spLogo, 'opacity', String(spClamp01((t - SP.entry0) / 0.12)));
+        spSet(spLogo, 'transform', 'scale(' + (0.7 * kEntry) + ')');
         var sideW = 1060 * kEntry;
-        spSideL.style.transform = 'translate(' + (960 - sideW / 2 - 286) + 'px,' + (540 - 216.5) + 'px)';
-        spSideR.style.transform = 'translate(' + (960 + sideW / 2) + 'px,' + (540 - 216.5) + 'px) scaleX(-1)';
-        spSideL.style.opacity = spSideR.style.opacity = spClamp01(kEntry * 1.15);
-        spPowered.style.opacity = kEntry;
+        spSet(spSideL, 'transform', 'translate(' + (960 - sideW / 2 - 286) + 'px,' + (540 - 216.5) + 'px)');
+        spSet(spSideR, 'transform', 'translate(' + (960 + sideW / 2) + 'px,' + (540 - 216.5) + 'px) scaleX(-1)');
+        var sideAlpha = String(spClamp01(kEntry * 1.15));
+        spSet(spSideL, 'opacity', sideAlpha);
+        spSet(spSideR, 'opacity', sideAlpha);
+        spSet(spPowered, 'opacity', String(kEntry));
         var on = t >= SP.animIn;
-        spAnim.style.opacity = on ? 1 : 0;
+        spSet(spAnim, 'opacity', on ? '1' : '0');
         if (on) {
             var tc = t - SP.animIn;
             for (var i = 0; i < spParas.length; i++) {
                 var w = 0.5 + 0.5 * Math.sin(tc * SP.paraSpeed - i * 1.05);
                 var pw = 0.30 + 0.70 * w;
-                spParas[i].style.opacity = (0.35 + 0.65 * w);
-                spParas[i].style.transform = 'skewX(-20deg) translateY(' + (-(1.2 * w)) + 'px) scaleY(' + (0.6 + 0.5 * pw) + ')';
+                spSet(spParas[i], 'opacity', String(0.35 + 0.65 * w));
+                // 先做缩放/倾斜，再整体上下浮动；浮动不再带动斜边横移，三条始终围绕舞台中心对称。
+                spSet(spParas[i], 'transform', 'translateY(' + (-(1.2 * w)) + 'px) skewX(-20deg) scaleY(' + (0.6 + 0.5 * pw) + ')');
             }
         }
     }
     var spStartPerf = 0, spStarted = false;
+    // CEF 以屏幕刷新率（这里为240Hz）驱动 rAF；软件绘制整屏的预算远小于手机 GPU。
+    // 用固定60Hz采样输出，保留时间轴与缓动曲线，同时把宿主合成负担降到约四分之一。
+    var SP_FRAME_MS = 1000 / 60;
+    var spNextRender = 0;
     function spTick(now){
-        spRender((now - spStartPerf) / 1000);
+        if (!spStarted) return;
+        if (spNextRender === 0 || now + 0.5 >= spNextRender) {
+            spRender((now - spStartPerf) / 1000);
+            spNextRender += SP_FRAME_MS;
+            if (spNextRender <= now) spNextRender = now + SP_FRAME_MS; // 长时间占屏后恢复，不补帧也不倒退
+        }
         requestAnimationFrame(spTick);
     }
     function startSplash(){
         if (spStarted) return;
+        if (!bootSplashEnabled){
+            console.log('[Event] Splash_Skip');
+            return;
+        }
         spStarted = true;
         spFit();
         window.addEventListener('resize', spFit);
         spRoot.classList.add('on');
+        spNextRender = 0;
+        // 开屏已完全盖住锁屏页；移除下面的 WebGL/视差/黑幕合成层，后续只绘制开屏本身。
+        stage.style.display = 'none';
+        blackout.style.display = 'none';
+        var topLayer = document.getElementById('RPCN_topLayer');
+        if (topLayer) topLayer.style.display = 'none';
+        var errLayer = document.getElementById('RPCN_err');
+        if (errLayer) errLayer.style.display = 'none';
         spRender(0);
         spStartPerf = performance.now();
         console.log('[Event] Splash_Start');
@@ -2286,6 +2611,8 @@
         accept: function(){
             if (accepting) return;
             accepting = true;
+            // 密码已通过，底层地图/粒子/视差不再可见，立刻停止它们的常驻动画循环。
+            window.RPCN_SUSPEND_BG = true;
             playTap && 0;
             stage.style.transition = 'opacity 1s linear';
             stage.style.opacity = '0';
@@ -2308,8 +2635,9 @@
     };
 
     /* ===== 锁屏宿主桥：原生侧裁决（wrong / accept） ===== */
-    window.__phigrVerdict = function(kind){
+    window.__phigrVerdict = function(kind, showSplash){
         console.log('[Host] verdict ' + kind);
+        if (kind === 'accept') bootSplashEnabled = showSplash !== false;
         var P = window.RPCN_Password;
         if (!P) return;
         if (kind === 'wrong' && P.hostWrong) P.hostWrong();
@@ -2367,12 +2695,13 @@
         var last = 0;
         var litePar = /[?&]lite=1/.test(location.search);
         var lastLite = 0;
+        var parMs = 1000 / ((window.RPCN_RUNTIME && window.RPCN_RUNTIME.fps) || 30);
         function tick(now){
-            if (litePar){   // LITE：视差层同步节拍到 ≈30fps，减少无谓的层重绘
-                requestAnimationFrame(tick);
-                if (lastLite && now - lastLite < 33) return;
-                lastLite = now;
-            }
+            if (window.RPCN_SUSPEND_BG) return;
+            requestAnimationFrame(tick);
+            // 视差层跟随配置帧率（吸收 rAF 抖动），减少无谓的层重绘
+            if (lastLite && now - lastLite < parMs * 0.75) return;
+            lastLite = now;
             var dt = last ? Math.min(litePar ? 0.1 : 0.05, (now - last) / 1000) : 0;
             last = now;
             var k = dt > 0 ? Math.min(1, dt * 5.0) : 0;
@@ -2385,14 +2714,19 @@
                     if (L.nodes[j].style.translate !== s) L.nodes[j].style.translate = s;
                 }
             }
-            requestAnimationFrame(tick);
         }
         requestAnimationFrame(tick);
     })();
 
     /* ===== 背景层持有的循环 BGM：WebAudio（buffer loop → lowpass → gain） ===== */
     (function(){
-        // bgm_data.js 延迟加载（首屏显示后再注入，15.5MB 不进首屏关键路径）；加载完若此前已请求播放则自动开始
+        if (RUNTIME.music === false){
+            // 配置关闭 BGM：不创建 AudioContext、不加载 bgm_data.js（省掉约 1.55MB 脚本解析与音频解码）；接口保留为空操作
+            window.RPCN_Audio = { start: function(){}, setLowpass: function(){}, fadeOut: function(){}, restore: function(){} };
+            console.log('[audio] BGM disabled by config');
+            return;
+        }
+        // bgm_data.js 延迟加载（首屏显示后再注入，约 1.55MB 不进首屏关键路径）；加载完若此前已请求播放则自动开始
         var ctx = null, lp = null, gain = null, buf = null, src = null, started = false, decoding = false, b64buf = null;
         var wantStart = false, bgmReq = false;
         function b64ToBuf(b64){
@@ -2413,6 +2747,22 @@
             if (!ctx || !buf || src) return;
             src = ctx.createBufferSource(); src.buffer = buf; src.loop = true; src.connect(lp); src.start(0);
         }
+        /* 预热只解码，不播放、不恢复 AudioContext：这样首次打开面板时不用在点击回调里
+         * 同步拆 base64/分配解码输入，真正到用户手势时只 resume + 启动已解码的 buffer。 */
+        function prepareBuffer(){
+            if (buf || decoding || !ctx) return;
+            var BGM = window.RPCN_BGM_BASE64 || '';
+            if (!BGM) return;
+            decoding = true;
+            try { if (!b64buf) b64buf = b64ToBuf(BGM); } catch(e){ decoding = false; return; }
+            var copy = b64buf.slice(0);
+            function ok(dec){ buf = dec; decoding = false; if (started) playBuf(); }
+            function bad(){ decoding = false; if (started && !buf) started = false; }
+            try {
+                var pr = ctx.decodeAudioData(copy, ok, bad);
+                if (pr && pr.catch) pr.catch(bad);
+            } catch(e){ bad(); }
+        }
         function start(){
             var BGM = window.RPCN_BGM_BASE64 || '';
             if (!BGM){ wantStart = true; loadBgm(); return; }
@@ -2421,16 +2771,8 @@
             ensureCtx(); if (!ctx) return;
             try { if (ctx.state === 'suspended') ctx.resume(); } catch(e){}
             if (buf){ playBuf(); return; }
-            if (decoding) return;
-            decoding = true;
-            try { if (!b64buf) b64buf = b64ToBuf(BGM); } catch(e){ decoding = false; started = false; return; }
-            var copy = b64buf.slice(0);
-            function ok(dec){ buf = dec; decoding = false; playBuf(); }
-            function bad(){ decoding = false; started = false; }
-            try {
-                var pr = ctx.decodeAudioData(copy, ok, bad);
-                if (pr && pr.catch) pr.catch(bad);
-            } catch(e){ bad(); }
+            if (decoding) return;   // 已预热中，ok() 完成后会因 started=true 自动 playBuf()
+            prepareBuffer();
         }
         function setLowpass(on){
             ensureCtx(); if (!ctx || !lp) return;
@@ -2466,7 +2808,7 @@
             bgmReq = true;
             var s = document.createElement('script');
             s.src = 'assets/bgm_data.js';
-            s.onload = function(){ if (wantStart) start(); };
+            s.onload = function(){ if (wantStart) start(); else { ensureCtx(); prepareBuffer(); } };
             s.onerror = function(){ bgmReq = false; };
             document.head.appendChild(s);
         }
@@ -2481,6 +2823,7 @@
     })();
 })();
 </script>
+
 
 </body>
 </html>

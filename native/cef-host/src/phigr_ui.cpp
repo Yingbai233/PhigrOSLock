@@ -4,11 +4,13 @@
 // 日志: C:\ProgramData\PhigrOSCP\cefhost.log
 
 #include <windows.h>
+#include <timeapi.h>
 #include <imm.h>
 #include <powrprof.h>
 #include <sddl.h>
 #include <string>
 #include <vector>
+#include <thread>
 #include <cstdarg>
 #include <cstdio>
 #include "include/cef_app.h"
@@ -22,6 +24,8 @@
 #include <psapi.h>
 #include "include/cef_load_handler.h"
 #include "include/cef_render_handler.h"
+#include "include/cef_parser.h"
+#include "include/cef_values.h"
 
 static const wchar_t* kLogPath = L"C:\\ProgramData\\PhigrOSCP\\cefhost.log";
 static ULONGLONG g_t0 = 0;
@@ -30,14 +34,31 @@ static HWND g_hwnd = nullptr;
 static int g_w = 0, g_h = 0;
 static std::wstring g_url;
 static std::wstring g_udf;
+static const int kMaxFps = 500;     // 与页面 config.json 的允许上限保持一致（CEF 160 已取消旧的 60fps 限制）
+static int g_hostHz = 60;           // 当前显示模式支持的最高刷新率（Win32 枚举显示模式；自动帧率用）
+static int g_fps = 60;              // 实际 OSR 帧率上限：fps="auto" → g_hostHz，数字 → 显式值，限制 1~kMaxFps
+static std::wstring g_cfgQuery;     // "phigr_cfg=...&phigr_hz=<detected>"，追加到 g_url 交给页面
 static CefRefPtr<CefBrowser> g_browser;
 static std::vector<unsigned char> g_frame;
+static std::vector<unsigned char> g_fxFrame;   // 错误脉冲时在宿主侧叠加红幕的帧缓冲（不写回 CEF 帧）
 static int g_fw = 0, g_fh = 0;
 static CRITICAL_SECTION g_frameCs;
 static volatile LONG g_paintCount = 0;
 static bool g_quitting = false;
 static bool g_timerSet = false;
-static bool g_shownFirstPaint = false;   // 页面已画出内容（非全黑）
+static bool g_shownFirstPaint = false;   // 已收到第一帧并发出显示信号
+// v38：开机预热。--warm 实例在 Winlogon 桌面隐藏启动，等 CEF、资源、头像和首帧全部完成后
+// 挂起渲染保存现场；真正锁屏时由凭据提供程序通过管道 WARM_SHOW 唤醒并显示。
+// 这样切换输入不再重新加载 libcef/页面，也不会先显示黑窗、默认头像或半张页面。
+static bool g_warmMode = false;
+static volatile LONG g_warmClaimed = 0;       // CP 已认领，允许显示
+static volatile LONG g_pageReadyForPaint = 0; // 页面报告当前画面（含头像）已绘制完成
+static volatile LONG g_readyPaintCount = 0;   // 报告 ready 时宿主已有的 OnPaint 序号
+static bool g_warmPreloaded = false;          // 首次预热完成（仅 UI 线程访问）
+static bool g_warmWarming = false;            // 隐藏实例正在预演一次密码页打开动画（不播放声音）
+static bool g_warmResumeLogged = false;
+static HANDLE g_warmReadyEvent = nullptr;
+static const wchar_t* kWarmReadyEventName = L"Local\\PhigrOS_WarmReady";
 static bool g_onWinlogon = false;        // 本进程是否跑在 Winlogon 安全桌面（会话 1）
 static bool g_hiddenForUnlock = false;   // 已解锁被隐藏（挂起渲染保活，下次锁屏直接恢复）
 static bool g_seenWinlogon = false;      // 见过输入桌面=Winlogon（排除 LogonUI 启动瞬间输入桌面还是 Default 的抖动）
@@ -45,13 +66,215 @@ static bool g_unlockedByCp = false;      // CP 已报告登录成功（UNLOCK）
 static volatile LONG g_coverMode = 0;    // v34：accept 后保持窗口置顶黑幕盖住原生“欢迎”页，等输入桌面切离 Winlogon 再自退
 static ULONGLONG g_coverStart = 0;
 static ULONGLONG g_coverSwitchTick = 0;  // 检测到输入桌面离开 Winlogon 的时刻（延迟 400ms 让 Shell 启动页先画上再退）
+// v39：错误密码的整屏缩放脉冲改由宿主在最终合成时完成，页面不再逐帧缩放三个全屏图层。
+static bool g_wrongFxActive = false;     // 仅 UI 线程访问
+static ULONGLONG g_wrongFxStart = 0;
+static const UINT_PTR kWrongFxTimerId = 1007;
+static const ULONGLONG kWrongFxDurationMs = 1100;
+// 页面首次出现 / 再次锁屏恢复时的纯黑 → 完整页面渐显（只作用于宿主最终合成，不改页面动画）。
+static bool g_revealFxActive = false;      // 仅 UI 线程访问
+static ULONGLONG g_revealFxStart = 0;
+static const UINT_PTR kRevealFxTimerId = 1008;
+static const ULONGLONG kRevealFadeMs = 320;
+static void Log(const wchar_t* fmt, ...);   // 日志线程/实现定义在下方；渐显计时日志复用异步队列
+
+// WrongPasswordOptics 动画曲线（与 index.html 的 OPTICS_KEYS 相同，这里是单个 0..1 段）。
+static double WrongOpticsCurve(double t)
+{
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    const double outX = 0.0016863406635820866;
+    const double outY = 297.050048828125 * outX;
+    const double inX = 0.0;
+    const double inY = 1.0 - 0.00181258050724864;
+    double s = t;
+    for (int k = 0; k < 10; ++k)
+    {
+        double mt = 1.0 - s;
+        double x = 3.0 * mt * mt * s * outX + 3.0 * mt * s * s * inX + s * s * s;
+        double dx = 3.0 * mt * mt * outX + 6.0 * mt * s * (inX - outX) + 3.0 * s * s * (1.0 - inX);
+        if (fabs(x - t) < 1e-6 || fabs(dx) < 1e-7) break;
+        s -= (x - t) / dx;
+        if (s < 0.0) s = 0.0;
+        if (s > 1.0) s = 1.0;
+    }
+    double mt = 1.0 - s;
+    return 3.0 * mt * mt * s * outY + 3.0 * mt * s * s * inY + s * s * s;
+}
+
+static double WrongFxZoomAt(ULONGLONG now)
+{
+    if (!g_wrongFxActive) return 1.0;
+    double elapsed = (double)(now - g_wrongFxStart) / 1000.0;
+    if (elapsed >= (double)kWrongFxDurationMs / 1000.0) return 1.0;
+    double p = (elapsed - 0.1);
+    double fov = 110.0;
+    if (p > 0.0)
+    {
+        if (p > 1.0) p = 1.0;
+        double ov = WrongOpticsCurve(p);
+        if (ov < 0.0) ov = 0.0;
+        if (ov > 1.0) ov = 1.0;
+        fov = 110.0 * (1.0 - ov);
+    }
+    return 1.0 + 0.07 * (fov / 110.0);
+}
+
+// RedBG Image Fade 的 Unity 加权曲线（index.html 的 RED_FADE_KEYS），返回 0..1 的淡出进度。
+static double WrongRedCurve(double t)
+{
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    const double outX = 0.34907251596450806;
+    const double outY = 1.0098320245742798 * outX;
+    const double inX = 0.0;
+    const double inY = 1.0 - 0.0017919159727171063;
+    double s = t;
+    for (int k = 0; k < 10; ++k)
+    {
+        double mt = 1.0 - s;
+        double x = 3.0 * mt * mt * s * outX + 3.0 * mt * s * s * inX + s * s * s;
+        double dx = 3.0 * mt * mt * outX + 6.0 * mt * s * (inX - outX) + 3.0 * s * s * (1.0 - inX);
+        if (fabs(x - t) < 1e-6 || fabs(dx) < 1e-7) break;
+        s -= (x - t) / dx;
+        if (s < 0.0) s = 0.0;
+        if (s > 1.0) s = 1.0;
+    }
+    double mt = 1.0 - s;
+    return 3.0 * mt * mt * s * outY + 3.0 * mt * s * s * inY + s * s * s;
+}
+
+static double WrongFxRedAt(ULONGLONG now)
+{
+    if (!g_wrongFxActive) return 0.0;
+    double elapsed = (double)(now - g_wrongFxStart) / 1000.0;
+    double p = elapsed - 0.1;   // 原页面在 OnWrongPassword 后 100ms 才亮起红幕并开始 1s 淡出
+    if (p < 0.0) return 0.0;
+    if (p > 1.0) return 0.0;
+    double cv = WrongRedCurve(p);
+    if (cv < 0.0) cv = 0.0;
+    if (cv > 1.0) cv = 1.0;
+    return 0.6 * (1.0 - cv);
+}
+
+static double RevealFxAlphaAt(ULONGLONG now)
+{
+    if (!g_revealFxActive) return 1.0;
+    ULONGLONG elapsed = now - g_revealFxStart;
+    if (elapsed >= kRevealFadeMs) return 1.0;
+    double t = (double)elapsed / (double)kRevealFadeMs;
+    double inv = 1.0 - t;
+    return 1.0 - inv * inv * inv;   // ease-out：一开始就有可见进展，后半段柔和落定
+}
+
+static void StartRevealFade(HWND hwnd)
+{
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (g_revealFxActive) return;   // 同一轮显示只启动一次，不因额外的就绪通知重置进度
+    g_revealFxActive = true;
+    g_revealFxStart = GetTickCount64();
+    SetTimer(hwnd, kRevealFxTimerId, 15, nullptr);
+    Log(L"reveal-fx: page fade-in from black started (%llums ease-out)", kRevealFadeMs);
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+static void StopRevealFade(HWND hwnd)
+{
+    if (!g_revealFxActive) return;
+    g_revealFxActive = false;
+    if (hwnd && IsWindow(hwnd)) KillTimer(hwnd, kRevealFxTimerId);
+}
+
+// 宿主最终合成的两层轻量处理：
+//  · redQ：与 #redbg 相同的径向红色 screen 混合（错误密码的 100ms 保持 + 1s 曲线淡出）；
+//  · revealAlpha：页面出现时整帧乘亮度，0=纯黑、1=原画面（320ms ease-out）。
+// 先按当前帧的系数生成 256 级/通道查表，逐像素只需一次 sqrt + 几次查表；不修改 CEF 原始帧，也不迫使浏览器重绘整页。
+static void ApplyHostFrameFx(const unsigned char* src, unsigned char* dst, int w, int h, double q, double revealAlpha)
+{
+    static const int N = 128;
+    static float baseR[N + 2], baseG[N + 2], baseB[N + 2];
+    static std::vector<float> nx2;
+    static unsigned char lutR[N + 2][256], lutG[N + 2][256], lutB[N + 2][256];
+    static bool built = false;
+    static int builtW = 0, builtH = 0;
+    if (!built || builtW != w || builtH != h)
+    {
+        built = true; builtW = w; builtH = h;
+        // index.html layout：RedBG 是 root 向四周扩 25% 的 1.5W×1.5H 盒子；
+        // radial-gradient ellipse at 50% 45%，默认 farthest-corner。
+        double rx = w * 1.114961;   // 对 16:9 的渐变盒精确解；row 的 y 半径随 h/w 同比例
+        double ry = rx * (double)h / (double)w;
+        double cx = w * 0.5, cy = h * 0.425;
+        nx2.resize(w);
+        for (int x = 0; x < w; ++x)
+        {
+            double nx = ((double)x + 0.5 - cx) / rx;
+            nx2[x] = (float)(nx * nx);
+        }
+        for (int i = 0; i <= N + 1; ++i)
+        {
+            double r = (double)i / N;
+            double sr, sg, sb, sa;
+            if (r <= 0.55)
+            {
+                double f = r / 0.55;
+                sr = 255.0 - 75.0 * f; sg = 40.0 * (1.0 - f); sb = sg; sa = 0.35 + 0.20 * f;
+            }
+            else
+            {
+                double f = (r - 0.55) / 0.45; if (f > 1.0) f = 1.0;
+                sr = 180.0 - 100.0 * f; sg = 0.0; sb = 0.0; sa = 0.55 + 0.20 * f;
+            }
+            baseR[i] = (float)(sa * sr / 255.0);
+            baseG[i] = (float)(sa * sg / 255.0);
+            baseB[i] = (float)(sa * sb / 255.0);
+        }
+    }
+    // 把红色 screen 系数和渐显亮度合成到 256 级/通道的查表里。
+    if (revealAlpha < 0.0) revealAlpha = 0.0;
+    if (revealAlpha > 1.0) revealAlpha = 1.0;
+    for (int i = 0; i <= N + 1; ++i)
+    {
+        float kr = (float)(q * baseR[i]), kg = (float)(q * baseG[i]), kb = (float)(q * baseB[i]);
+        for (int v = 0; v < 256; ++v)
+        {
+            int vr = (int)((v + kr * (255 - v)) * revealAlpha + 0.5f);
+            int vg = (int)((v + kg * (255 - v)) * revealAlpha + 0.5f);
+            int vb = (int)((v + kb * (255 - v)) * revealAlpha + 0.5f);
+            lutR[i][v] = (unsigned char)(vr > 255 ? 255 : vr);
+            lutG[i][v] = (unsigned char)(vg > 255 ? 255 : vg);
+            lutB[i][v] = (unsigned char)(vb > 255 ? 255 : vb);
+        }
+    }
+    const double rx = w * 1.114961;
+    const double ry = rx * (double)h / (double)w;
+    const double cy = h * 0.425;
+    for (int y = 0; y < h; ++y)
+    {
+        double ny = ((double)y + 0.5 - cy) / ry;
+        float ny2f = (float)(ny * ny);
+        const unsigned char* sp = src + (size_t)y * w * 4;
+        unsigned char* dp = dst + (size_t)y * w * 4;
+        for (int x = 0; x < w; ++x)
+        {
+            float rr = sqrtf(nx2[x] + ny2f);
+            int i = (int)(rr * N);
+            if (i > N + 1) i = N + 1;
+            dp[0] = lutB[i][sp[0]];
+            dp[1] = lutG[i][sp[1]];
+            dp[2] = lutR[i][sp[2]];
+            dp[3] = 255;
+            sp += 4; dp += 4;
+        }
+    }
+}
 static DWORD WINAPI HardExitThread(LPVOID)
 {
     Sleep(1500);
     TerminateProcess(GetCurrentProcess(), 0);
     return 0;
 }
-static volatile LONG g_shownSignal = 0;  // 已发出“显示窗口”信号（画面有内容后才发）
+static volatile LONG g_shownSignal = 0;  // 已收到 CEF 的第一帧画面
 static volatile DWORD g_mainTid = 0;     // UI/主线程 tid（= CEF 浏览器主线程）
 // ---- UI 线程卡顿诊断：记录最近处理的两条窗口消息（1004 监督每 150ms 跑一次，发现间隔>2s 说明中间被什么堵住了）----
 static volatile LONG g_lastMsgId = 0, g_prevMsgId = 0;
@@ -69,6 +292,10 @@ static const size_t kLogPendingMax = 4000;
 
 static DWORD WINAPI LogWriterThread(LPVOID)
 {
+    // 正式运行写固定 SYSTEM 日志；仅本地权限不足的回归/调试可用 PHIGR_LOG_PATH 重定向。
+    wchar_t overridePath[1024] = {};
+    DWORD overrideLen = GetEnvironmentVariableW(L"PHIGR_LOG_PATH", overridePath, 1024);
+    std::wstring logPath = (overrideLen > 0 && overrideLen < 1024) ? std::wstring(overridePath, overrideLen) : std::wstring(kLogPath);
     for (;;)
     {
         Sleep(80);
@@ -82,7 +309,7 @@ static DWORD WINAPI LogWriterThread(LPVOID)
         for (auto& s : batch) total += s.size();
         all.reserve(total);
         for (auto& s : batch) all += s;
-        HANDLE h = CreateFileW(kLogPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE h = CreateFileW(logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h != INVALID_HANDLE_VALUE)
         {
             DWORD w = 0; const char* p = all.data(); DWORD left = (DWORD)all.size();
@@ -518,6 +745,197 @@ static std::wstring InputDesktopName()
     return name;
 }
 
+// ===================== v37：登录成功后的桌面平滑渐显 =====================
+// 宿主窗口属于 Winlogon 桌面，输入桌面切到 Default 后它就不再可见，无法在桌面上做淡出。
+// 因此接受密码后由宿主拉起一个轻量辅助进程，并让该进程直接运行在 Winlogon\WinSta0 的
+// “Default”桌面：它先盖一层纯黑置顶、鼠标穿透的分层窗口，使 Winlogon 黑幕 → 用户桌面
+// 之间保持连续黑色；确认桌面已切换且 Explorer 桌面窗口已可见后，再把黑色按 smoothstep
+// 在 900ms 内渐隐到 0，露出完整桌面。辅助进程只画 GDI 黑色渐变，不初始化 CEF。
+static const wchar_t* kFadeOverlayClass = L"PhigrOSDesktopFadeOverlay";
+static const int kFadeOverlayMs = 900;
+static const int kFadeShellWaitMs = 1800;
+static const int kFadeSwitchWaitMs = 150000;
+
+static LRESULT CALLBACK FadeOverlayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc; GetClientRect(hwnd, &rc);
+        FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static void PumpFadeMessages()
+{
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+    {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+static int RunDesktopFadeOverlay()
+{
+    LogInit();
+    Log(L"fade: helper start desktop-process (GDI, no CEF)");
+    // 仅用于本地回归：跳过桌面切换/Shell 等待，立即演示淡出（真实宿主永远不带这个参数）。
+    const bool selfTest = wcsstr(GetCommandLineW(), L" --fade-test") != nullptr;
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = FadeOverlayWndProc;
+    wc.hInstance = hi;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+    wc.lpszClassName = kFadeOverlayClass;
+    RegisterClassExW(&wc);   // 本进程独立实例，注册失败只会是极端资源问题
+
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0) { vx = 0; vy = 0; vw = GetSystemMetrics(SM_CXSCREEN); vh = GetSystemMetrics(SM_CYSCREEN); }
+    HWND hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        kFadeOverlayClass, L"PhigrOS Desktop Fade", WS_POPUP,
+        vx, vy, vw, vh, nullptr, nullptr, hi, nullptr);
+    if (!hwnd)
+    {
+        Log(L"fade: CreateWindowExW FAILED err=%lu", GetLastError());
+        return 2;
+    }
+    // 先设置全黑再显示：在桌面切换前额外一层保险，切换瞬间绝不会先闪出桌面。
+    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UpdateWindow(hwnd);
+    PumpFadeMessages();
+    ULONGLONG t0 = GetTickCount64();
+    Log(L"fade: overlay shown %dx%d at (%d,%d), waiting for desktop switch", vw, vh, vx, vy);
+
+    if (selfTest)
+    {
+        Log(L"fade: self-test mode, skip desktop/shell waits");
+    }
+    // 阶段 1：等输入桌面离开 Winlogon（Winlogon 上宿主窗口仍由页面渐暗，此处不用重复计时）。
+    for (; !selfTest;)
+    {
+        PumpFadeMessages();
+        std::wstring in = InputDesktopName();
+        if (in != L"Winlogon" && in != L"?")
+        {
+            Log(L"fade: input desktop -> %s after %llums", in.c_str(), GetTickCount64() - t0);
+            break;
+        }
+        if (GetTickCount64() - t0 > (ULONGLONG)kFadeSwitchWaitMs)
+        {
+            Log(L"fade: switch wait timeout (%dms), abort overlay", kFadeSwitchWaitMs);
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        Sleep(12);
+    }
+
+    // 阶段 2：等 Explorer 的桌面窗口可见（最多 1.8s），避免刚切桌面时把未绘制桌面的空白/闪烁露出来。
+    // 遮罩创建时已置顶，这里不再每轮 SetWindowPos：切换瞬间反复抢 z-order 会让 Explorer 图标重排、看起来顿一下。
+    ULONGLONG switched = GetTickCount64();
+    for (; !selfTest;)
+    {
+        PumpFadeMessages();
+        HWND shell = GetShellWindow();
+        if (shell && IsWindowVisible(shell))
+        {
+            Log(L"fade: shell window visible after %llums", GetTickCount64() - switched);
+            break;
+        }
+        if (GetTickCount64() - switched >= (ULONGLONG)kFadeShellWaitMs)
+        {
+            Log(L"fade: shell wait timeout (%dms), start fade anyway", kFadeShellWaitMs);
+            break;
+        }
+        Sleep(16);
+    }
+
+    // 阶段 3：纯黑 alpha 255 → 0，smoothstep 曲线，900ms 左右。
+    // 用 QPC 计时，并临时把系统睡眠粒度降到 1ms（只持续这 ~0.9 秒），
+    // 不再依赖默认 ~15.6ms 的 Sleep 步进，避免渐隐出现台阶和顿挫。
+    // 不直接阻塞在 DwmFlush 上：该调用在部分桌面/合成器状态下可能长时间不返回。
+    timeBeginPeriod(1);
+    Log(L"fade: starting desktop reveal (%dms smoothstep, 1ms paced)", kFadeOverlayMs);
+    LARGE_INTEGER qpf, qStart, qNow;
+    QueryPerformanceFrequency(&qpf);
+    QueryPerformanceCounter(&qStart);
+    int lastAlpha = 255;
+    int updates = 0;
+    for (;;)
+    {
+        PumpFadeMessages();
+        QueryPerformanceCounter(&qNow);
+        double ms = (double)(qNow.QuadPart - qStart.QuadPart) * 1000.0 / (double)qpf.QuadPart;
+        double t = ms >= (double)kFadeOverlayMs ? 1.0 : ms / (double)kFadeOverlayMs;
+        double eased = t * t * (3.0 - 2.0 * t);
+        int alpha = (int)(255.0 * (1.0 - eased) + 0.5);
+        if (alpha < 0) alpha = 0;
+        if (alpha > 255) alpha = 255;
+        if (alpha != lastAlpha)
+        {
+            SetLayeredWindowAttributes(hwnd, 0, (BYTE)alpha, LWA_ALPHA);
+            lastAlpha = alpha;
+            ++updates;
+        }
+        if (t >= 1.0) break;
+        Sleep(1);
+    }
+    timeEndPeriod(1);
+    Log(L"fade: desktop reveal done, elapsed=%llums (curve=%dms, updates=%d)", GetTickCount64() - t0, kFadeOverlayMs, updates);
+    ShowWindow(hwnd, SW_HIDE);
+    DestroyWindow(hwnd);
+    Sleep(150);   // 给异步日志线程留出落盘时间；窗口已销毁，用户看不到这段等待
+    return 0;
+}
+
+static void LaunchDesktopFadeOverlay()
+{
+    wchar_t exe[32768] = {};
+    DWORD n = GetModuleFileNameW(nullptr, exe, (DWORD)(sizeof(exe) / sizeof(exe[0])));
+    if (n == 0 || n >= sizeof(exe) / sizeof(exe[0]))
+    {
+        Log(L"fade: GetModuleFileNameW failed err=%lu, desktop fade disabled", GetLastError());
+        return;
+    }
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --fade-overlay";
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.lpDesktop = const_cast<LPWSTR>(L"WinSta0\\Default");
+    PROCESS_INFORMATION pi = {};
+    BOOL ok = CreateProcessW(exe, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
+    if (ok)
+    {
+        Log(L"fade: launched Default-desktop fade overlay pid=%lu", pi.dwProcessId);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    else
+    {
+        Log(L"fade: CreateProcessW on Default desktop FAILED err=%lu", GetLastError());
+    }
+}
+
 // 把键盘焦点从 LogonUI 自己的登录控件抢回宿主窗口（否则打字/回车都进了系统密码框）。
 // 注意：不能用 AttachThreadInput 同步调用——若 LogonUI 主线程此刻正卡在我们的 CP 回调里会死锁
 // （15:43 实测：首帧回调里 Attach 后整个消息循环卡死、CPU 归零）。宿主是前台进程 LogonUI 的子进程，
@@ -555,7 +973,9 @@ static void InjectHostJs()
 // ---- 当前 Windows 用户的真实账户头像 → data URI 注入页面中央六边形 ----
 // 查找顺序：HKLM\...\AccountPicture\Users\<SID>\Image448..32 指向的图片 → 用户配置目录 AccountPictures 里最大的图片
 // → C:\ProgramData\Microsoft\User Account Pictures\<user>.png → user.png（系统默认头像）。
-// 每次锁屏拉起页面 / 解锁后恢复都会重新读一遍，用户改了头像后自动跟着变。
+// 头像字节只在此处扫描/编码一次，并把可直接注入页面的 data URI 持久化缓存到 ProgramData。
+// 每次请求仍会核对当前头像来源的路径、大小、创建时间和修改时间；完全一致就命中缓存，
+// 用户换了头像（来源或任何时间戳变化）才重新读取图片、base64 编码并覆盖缓存。
 static std::wstring g_userName;   // CP 通过 --user= 传入的默认登录用户名（宿主以 SYSTEM 运行，不能靠 GetUserName）
 
 static bool ReadWholeFileW(const std::wstring& path, std::vector<unsigned char>& out)
@@ -572,6 +992,192 @@ static bool ReadWholeFileW(const std::wstring& path, std::vector<unsigned char>&
     CloseHandle(h);
     if (!ok || got != (DWORD)out.size()) { out.clear(); return false; }
     return true;
+}
+
+// ---- 每次系统启动只在第一次成功登录时显示 SaturnOS 开屏 ----
+// 不能把“守卫进程的 bootDone”当展示条件（它还会随着遮挡状态变化）；这里按 Windows 启动时刻
+// 生成一个本次启动内稳定的编号，并在接受密码时记下。后续锁屏解锁读到同一个编号就跳过开屏，
+// 页面继续保持黑底直到底层切到用户桌面，避免加载页刚露一点就消失的闪动。
+static unsigned long long SplashBootId()
+{
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER ui;
+    ui.LowPart = ft.dwLowDateTime;
+    ui.HighPart = ft.dwHighDateTime;
+    ULONGLONG unixSec = (ui.QuadPart - 116444736000000000ULL) / 10000000ULL;
+    ULONGLONG uptimeSec = GetTickCount64() / 1000ULL;
+    return unixSec > uptimeSec ? unixSec - uptimeSec : 0ULL;
+}
+
+static std::wstring SplashShownPath()
+{
+    // 正式运行固定在 ProgramData；环境变量只供隔离回归把标记写到测试目录。
+    wchar_t overridePath[1024] = {};
+    DWORD n = GetEnvironmentVariableW(L"PHIGR_SPLASH_STATE", overridePath, 1024);
+    if (n > 0 && n < 1024) return std::wstring(overridePath, n);
+    return L"C:\\ProgramData\\PhigrOSCP\\boot_splash.id";
+}
+
+static bool TakeFirstBootSplash()
+{
+    const unsigned long long boot = SplashBootId();
+    const std::string want = std::to_string(boot);
+    const std::wstring path = SplashShownPath();
+    std::vector<unsigned char> raw;
+    if (ReadWholeFileW(path, raw))
+    {
+        // 只取标记里的十进制数字，容忍末尾换行与 UTF-8 BOM。
+        std::string digits;
+        for (unsigned char c : raw)
+        {
+            if (c >= '0' && c <= '9') digits.push_back((char)c);
+            else if (!digits.empty()) break;
+        }
+        if (digits == want)
+        {
+            Log(L"boot-splash: already shown in boot %llu -> skip this unlock", boot);
+            return false;
+        }
+    }
+
+    CreateDirectoryW(L"C:\\ProgramData\\PhigrOSCP", nullptr);
+    const std::wstring tmp = path + L".tmp";
+    const std::string body = want + "\n";
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    bool ok = (h != INVALID_HANDLE_VALUE);
+    if (ok)
+    {
+        DWORD written = 0;
+        ok = WriteFile(h, body.data(), (DWORD)body.size(), &written, nullptr) != FALSE && written == body.size();
+        CloseHandle(h);
+        ok = ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+        if (!ok) DeleteFileW(tmp.c_str());
+    }
+    if (ok) Log(L"boot-splash: first successful login in boot %llu -> show splash", boot);
+    else Log(L"boot-splash: first successful login in boot %llu -> show splash (state save failed err=%lu)", boot, GetLastError());
+    return true;
+}
+
+// ---------------- merged_ui/config.json（页面运行配置） ----------------
+// 宿主只需要 fps 来设置 OSR 帧率；分辨率 / 音乐 / 音效由页面自己解析。
+// 原始 JSON 通过 URL 参数 phigr_cfg 原样交给页面，宿主和页面不会出现两套解析规则。
+static std::wstring UrlEncodeUtf8(const std::string& s)
+{
+    static const wchar_t* hex = L"0123456789ABCDEF";
+    std::wstring o;
+    o.reserve(s.size() * 3);
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        unsigned char c = (unsigned char)s[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~')
+            o.push_back((wchar_t)c);
+        else { o.push_back(L'%'); o.push_back(hex[c >> 4]); o.push_back(hex[c & 15]); }
+    }
+    return o;
+}
+
+// 当前主显示器、与当前分辨率/色深匹配的非隔行显示模式中的最高刷新率。
+// 例：1080p 显示器支持 60/120/144/240 → 240。只查显示模式，不修改系统显示设置。
+static int DetectMaxRefreshRate()
+{
+    DEVMODEW cur = {};
+    cur.dmSize = sizeof(cur);
+    if (!EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &cur))
+    {
+        Log(L"display: EnumDisplaySettings(ENUM_CURRENT_SETTINGS) failed err=%lu -> fallback 60Hz", GetLastError());
+        return 60;
+    }
+    int best = 0;
+    int modeCount = 0;
+    for (DWORD i = 0; i < 4096; ++i)
+    {
+        DEVMODEW dm = {};
+        dm.dmSize = sizeof(dm);
+        if (!EnumDisplaySettingsW(nullptr, i, &dm)) break;
+        if (dm.dmPelsWidth != cur.dmPelsWidth || dm.dmPelsHeight != cur.dmPelsHeight || dm.dmBitsPerPel != cur.dmBitsPerPel) continue;
+        if (dm.dmDisplayFlags & DM_INTERLACED) continue;
+        int hz = (int)dm.dmDisplayFrequency;
+        if (hz <= 1 || hz > 1000) continue;
+        ++modeCount;
+        if (hz > best) best = hz;
+    }
+    int curHz = (int)cur.dmDisplayFrequency;
+    if (best <= 0 && curHz > 1 && curHz <= 1000) best = curHz;
+    if (best <= 0) best = 60;
+    if (best > kMaxFps) best = kMaxFps;
+    Log(L"display: current=%ux%u@%dHz bpp=%u, matching modes=%d, max refresh=%dHz -> auto fps cap=%d",
+        (unsigned)cur.dmPelsWidth, (unsigned)cur.dmPelsHeight, curHz, (unsigned)cur.dmBitsPerPel, modeCount, best, best);
+    return best;
+}
+
+static void LoadHostConfig(const std::wstring& path)
+{
+    g_cfgQuery.clear();
+    g_hostHz = DetectMaxRefreshRate();
+    g_fps = g_hostHz;                   // 缺省/自动：显示器最大刷新率
+    std::wstring hzQuery = L"phigr_hz=" + std::to_wstring(g_hostHz) + L"&phigr_direct=1";
+    std::vector<unsigned char> data;
+    if (!ReadWholeFileW(path, data))
+    {
+        g_cfgQuery = hzQuery;
+        Log(L"config: not found or unreadable (%s) -> defaults fps=%d (display max refresh)", path.c_str(), g_fps);
+        return;
+    }
+    std::string json((const char*)data.data(), data.size());
+    if (json.size() >= 3 && (unsigned char)json[0] == 0xEF && (unsigned char)json[1] == 0xBB && (unsigned char)json[2] == 0xBF) json.erase(0, 3);
+    CefRefPtr<CefValue> root = CefParseJSON(CefString(json), JSON_PARSER_RFC);
+    if (!root || root->GetType() != VTYPE_DICTIONARY)
+    {
+        g_cfgQuery = hzQuery;
+        Log(L"config: invalid JSON in %s -> defaults fps=%d (display max refresh)", path.c_str(), g_fps);
+        return;
+    }
+    CefRefPtr<CefDictionaryValue> d = root->GetDictionary();
+    int fps = g_hostHz;
+    bool autoFps = true;
+    if (d && d->HasKey("fps"))
+    {
+        CefValueType t = d->GetType("fps");
+        bool valid = false;
+        if (t == VTYPE_INT) { int v = d->GetInt("fps"); if (v > 0) { fps = v; valid = true; } }
+        else if (t == VTYPE_DOUBLE) { int v = (int)d->GetDouble("fps"); if (v > 0) { fps = v; valid = true; } }
+        else if (t == VTYPE_STRING)
+        {
+            std::wstring s = d->GetString("fps").ToWString();
+            size_t a = s.find_first_not_of(L" \t\r\n"), b = s.find_last_not_of(L" \t\r\n");
+            s = (a == std::wstring::npos) ? L"" : s.substr(a, b - a + 1);
+            if (s.empty() || _wcsicmp(s.c_str(), L"auto") == 0 || _wcsicmp(s.c_str(), L"max") == 0)
+            {
+                autoFps = true;              // 自动 = 显示器最大刷新率
+            }
+            else
+            {
+                wchar_t* end = nullptr;
+                long v = wcstol(s.c_str(), &end, 10);
+                if (end != s.c_str() && *end == 0 && v > 0) { fps = (int)v; valid = true; }
+            }
+        }
+        if (valid) { autoFps = false; }
+        else if (t != VTYPE_STRING) Log(L"config: fps has unsupported/invalid value -> auto display max refresh (%d)", g_hostHz);
+    }
+    if (fps <= 0) fps = g_hostHz;
+    if (fps > kMaxFps) fps = kMaxFps;
+    g_fps = fps;
+    g_cfgQuery = L"phigr_cfg=" + UrlEncodeUtf8(json) + L"&" + hzQuery;
+    Log(L"config: loaded %s (%lu bytes) -> fps=%d (%s), display max=%dHz (JSON forwarded to page via URL)", path.c_str(), (unsigned long)data.size(), g_fps,
+        autoFps ? L"auto" : L"explicit", g_hostHz);
+}
+
+static void AppendConfigToUrl()
+{
+    if (g_cfgQuery.empty() || g_url.empty()) return;
+    size_t hash = g_url.find(L'#');
+    std::wstring frag = (hash == std::wstring::npos) ? L"" : g_url.substr(hash);
+    std::wstring base = (hash == std::wstring::npos) ? g_url : g_url.substr(0, hash);
+    base += (base.find(L'?') == std::wstring::npos) ? L"?" : L"&";
+    base += g_cfgQuery;
+    g_url = base + frag;
 }
 
 static std::string Base64OfBytes(const std::vector<unsigned char>& d)
@@ -693,9 +1299,203 @@ static std::wstring ResolveUserSid(const std::wstring& userName)
     return L"";
 }
 
+// ---- 账户头像持久缓存（只缓存最终 data URI，命中时不再读原图、不再 base64 编码） ----
+static const DWORD kAvatarCacheMagic = 0x56414850;   // "PHAV" (little-endian)
+static const DWORD kAvatarCacheVersion = 1;
+static const size_t kAvatarCacheMaxBytes = 2 * 1024 * 1024;
+struct AvatarCacheHeader
+{
+    DWORD magic;
+    DWORD version;
+    ULONGLONG fileSize;
+    ULONGLONG createTime;
+    ULONGLONG writeTime;
+    DWORD pathBytes;
+    DWORD uriBytes;
+};
+struct AvatarCacheEntry
+{
+    bool loaded = false;
+    bool valid = false;
+    std::wstring source;
+    ULONGLONG fileSize = 0;
+    ULONGLONG createTime = 0;
+    ULONGLONG writeTime = 0;
+    std::wstring uri;
+};
+static AvatarCacheEntry g_avatarCache;
+
+static std::wstring AvatarCachePath()
+{
+    // 正式运行固定在 ProgramData（SYSTEM 宿主有写权限）；环境变量仅供本机回归把缓存落到可写目录。
+    wchar_t overridePath[1024] = {};
+    DWORD n = GetEnvironmentVariableW(L"PHIGR_AVATAR_CACHE", overridePath, 1024);
+    if (n > 0 && n < 1024) return std::wstring(overridePath, n);
+    return L"C:\\ProgramData\\PhigrOSCP\\avatar_cache.bin";
+}
+
+static std::string AvatarCacheUtf8Of(const std::wstring& s)
+{
+    if (s.empty()) return std::string();
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return std::string();
+    std::string out((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), &out[0], n, nullptr, nullptr);
+    return out;
+}
+
+static std::wstring AvatarCacheWideOf(const std::string& s)
+{
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s.data(), (int)s.size(), &out[0], n);
+    return out;
+}
+
+static void EnsureAvatarCacheLoaded()
+{
+    if (g_avatarCache.loaded) return;
+    g_avatarCache.loaded = true;
+    std::wstring cachePath = AvatarCachePath();
+    std::vector<unsigned char> blob;
+    if (!ReadWholeFileW(cachePath, blob)) return;   // 首次运行还没有缓存文件：正常，不算错误
+    AvatarCacheHeader hdr = {};
+    if (blob.size() < sizeof(hdr))
+    {
+        Log(L"avatar-cache: ignored truncated cache (%lu bytes)", (unsigned long)blob.size());
+        return;
+    }
+    memcpy(&hdr, blob.data(), sizeof(hdr));
+    if (hdr.magic != kAvatarCacheMagic || hdr.version != kAvatarCacheVersion)
+    {
+        Log(L"avatar-cache: ignored incompatible cache (magic=%08lX version=%lu)", (unsigned long)hdr.magic, (unsigned long)hdr.version);
+        return;
+    }
+    if (hdr.pathBytes == 0 || hdr.uriBytes == 0 || hdr.pathBytes > 32768 || hdr.uriBytes > kAvatarCacheMaxBytes ||
+        (size_t)hdr.pathBytes + (size_t)hdr.uriBytes != blob.size() - sizeof(hdr))
+    {
+        Log(L"avatar-cache: ignored malformed cache (path=%lu uri=%lu total=%lu)", (unsigned long)hdr.pathBytes, (unsigned long)hdr.uriBytes, (unsigned long)blob.size());
+        return;
+    }
+    const char* p = (const char*)blob.data() + sizeof(hdr);
+    std::wstring source = AvatarCacheWideOf(std::string(p, hdr.pathBytes));
+    std::wstring uri = AvatarCacheWideOf(std::string(p + hdr.pathBytes, hdr.uriBytes));
+    if (source.empty() || uri.compare(0, 11, L"data:image/") != 0)
+    {
+        Log(L"avatar-cache: ignored invalid cache payload");
+        return;
+    }
+    g_avatarCache.valid = true;
+    g_avatarCache.source = source;
+    g_avatarCache.fileSize = hdr.fileSize;
+    g_avatarCache.createTime = hdr.createTime;
+    g_avatarCache.writeTime = hdr.writeTime;
+    g_avatarCache.uri = uri;
+    Log(L"avatar-cache: loaded %s (%llu bytes source, %llu chars URI)", source.c_str(), hdr.fileSize, (unsigned long long)uri.size());
+}
+
+static void SaveAvatarCache(const std::wstring& source, ULONGLONG fileSize, ULONGLONG createTime, ULONGLONG writeTime, const std::wstring& uri)
+{
+    g_avatarCache.loaded = true;
+    g_avatarCache.valid = true;
+    g_avatarCache.source = source;
+    g_avatarCache.fileSize = fileSize;
+    g_avatarCache.createTime = createTime;
+    g_avatarCache.writeTime = writeTime;
+    g_avatarCache.uri = uri;
+
+    std::string p8 = AvatarCacheUtf8Of(source), u8 = AvatarCacheUtf8Of(uri);
+    if (p8.empty() || u8.empty() || p8.size() > 32768 || u8.size() > kAvatarCacheMaxBytes)
+    {
+        Log(L"avatar-cache: in-memory only (payload too large: path=%lu uri=%lu)", (unsigned long)p8.size(), (unsigned long)u8.size());
+        return;
+    }
+    AvatarCacheHeader hdr = {};
+    hdr.magic = kAvatarCacheMagic;
+    hdr.version = kAvatarCacheVersion;
+    hdr.fileSize = fileSize;
+    hdr.createTime = createTime;
+    hdr.writeTime = writeTime;
+    hdr.pathBytes = (DWORD)p8.size();
+    hdr.uriBytes = (DWORD)u8.size();
+    std::vector<unsigned char> blob(sizeof(hdr) + p8.size() + u8.size());
+    memcpy(blob.data(), &hdr, sizeof(hdr));
+    memcpy(blob.data() + sizeof(hdr), p8.data(), p8.size());
+    memcpy(blob.data() + sizeof(hdr) + p8.size(), u8.data(), u8.size());
+
+    // 新文件首次落盘在部分机器上（实时防病毒扫描等）可能耗时几百毫秒。URI 此刻已经在内存中，
+    // 不能为了持久化而把头像注入或界面线程卡住；后台线程写临时文件，完整写完后原子替换。
+    // 缓存只是可重建的加速数据，不需要 FlushFileBuffers；进程提前退出最多留下 .tmp，下次覆盖。
+    std::wstring dest = AvatarCachePath(), tmp = dest + L".tmp";
+    const size_t uriChars = uri.size();
+    const size_t blobSize = blob.size();
+    try
+    {
+        std::thread([tmp, dest, source, fileSize, uriChars, blobSize, blob = std::move(blob)]() mutable
+        {
+            HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE)
+            {
+                Log(L"avatar-cache: background save FAILED (open err=%lu); current process still uses memory cache", GetLastError());
+                return;
+            }
+            DWORD written = 0;
+            BOOL ok = WriteFile(h, blob.data(), (DWORD)blob.size(), &written, nullptr);
+            DWORD werr = ok ? 0 : GetLastError();
+            CloseHandle(h);
+            if (!ok || written != (DWORD)blob.size())
+            {
+                DeleteFileW(tmp.c_str());
+                Log(L"avatar-cache: background save FAILED (write err=%lu, %lu/%lu bytes)", werr, (unsigned long)written, (unsigned long)blobSize);
+                return;
+            }
+            if (!MoveFileExW(tmp.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING))
+            {
+                DWORD merr = GetLastError();
+                DeleteFileW(tmp.c_str());
+                Log(L"avatar-cache: background replace FAILED (err=%lu); current process still uses memory cache", merr);
+                return;
+            }
+            Log(L"avatar-cache: saved %s (%llu bytes source, %llu chars URI, %lu bytes on disk)", source.c_str(), fileSize, (unsigned long long)uriChars, (unsigned long)blobSize);
+        }).detach();
+        Log(L"avatar-cache: queued background save (%lu bytes on disk)", (unsigned long)blobSize);
+    }
+    catch (...)
+    {
+        Log(L"avatar-cache: could not start background save; current process still uses memory cache");
+    }
+}
+
+static void InvalidateAvatarCache()
+{
+    if (!g_avatarCache.valid) return;
+    Log(L"avatar-cache: source no longer available -> invalidate cached avatar");
+    g_avatarCache.valid = false;
+    g_avatarCache.source.clear();
+    g_avatarCache.uri.clear();
+    DeleteFileW(AvatarCachePath().c_str());
+}
+
 static std::wstring BuildUserPictureDataUri()
 {
-    if (g_userName.empty()) { Log(L"userpic: no --user given, keep page default"); return L""; }
+    if (g_userName.empty())
+    {
+        // 预热宿主尚未被 CP 认领时还没有 --user。先使用上次同一头像缓存做首次绘制；
+        // 接管时 CP 会传真实用户名，命中同一缓存则 URI 相同，页面不会重画/闪默认头像。
+        if (g_warmMode)
+        {
+            EnsureAvatarCacheLoaded();
+            if (g_avatarCache.valid && !g_avatarCache.uri.empty())
+            {
+                Log(L"avatar-cache: HIT for warm boot (last account avatar, before CP claim)");
+                return g_avatarCache.uri;
+            }
+        }
+        Log(L"userpic: no --user given, keep page default");
+        return L"";
+    }
     std::vector<std::wstring> cands;
     std::wstring sidStr, profileDir;
     sidStr = ResolveUserSid(g_userName);
@@ -749,9 +1549,24 @@ static std::wstring BuildUserPictureDataUri()
     cands.push_back(L"C:\\ProgramData\\Microsoft\\User Account Pictures\\" + g_userName + L".png");
     cands.push_back(L"C:\\ProgramData\\Microsoft\\User Account Pictures\\user.png");
 
+    EnsureAvatarCacheLoaded();
     std::vector<unsigned char> data;
     for (auto& c : cands)
     {
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (!GetFileAttributesExW(c.c_str(), GetFileExInfoStandard, &fad) || (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        ULONGLONG fileSize = ((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        ULONGLONG createTime = ((ULONGLONG)fad.ftCreationTime.dwHighDateTime << 32) | fad.ftCreationTime.dwLowDateTime;
+        ULONGLONG writeTime = ((ULONGLONG)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
+        if (fileSize == 0 || fileSize > 8ULL * 1024 * 1024) continue;
+        // 命中条件严格到来源路径、大小、创建时间和修改时间全部一致；这里不打开原图、不重新编码。
+        if (g_avatarCache.valid && _wcsicmp(g_avatarCache.source.c_str(), c.c_str()) == 0 &&
+            g_avatarCache.fileSize == fileSize && g_avatarCache.createTime == createTime && g_avatarCache.writeTime == writeTime)
+        {
+            Log(L"avatar-cache: HIT %s (%llu bytes source, %llu chars URI; no re-read/re-encode)", c.c_str(), fileSize, (unsigned long long)g_avatarCache.uri.size());
+            return g_avatarCache.uri;
+        }
+        Log(L"avatar-cache: MISS %s -> read and rebuild cached URI", c.c_str());
         if (!ReadWholeFileW(c, data)) continue;
         const wchar_t* mime = ImageMimeOf(data);
         if (!mime) { Log(L"userpic: skip unsupported format %s", c.c_str()); continue; }
@@ -759,8 +1574,10 @@ static std::wstring BuildUserPictureDataUri()
         std::wstring uri = L"data:"; uri += mime; uri += L";base64,";
         uri += std::wstring(b64.begin(), b64.end());
         Log(L"userpic: picked %s (%lu bytes, %llu chars)", c.c_str(), (unsigned long)data.size(), (unsigned long long)uri.size());
+        SaveAvatarCache(c, fileSize, createTime, writeTime, uri);
         return uri;
     }
+    InvalidateAvatarCache();
     Log(L"userpic: no picture found for user=%s -> keep page default", g_userName.c_str());
     return L"";
 }
@@ -770,10 +1587,9 @@ static void InjectUserPicture()
     if (!g_browser.get() || !g_browser->GetMainFrame().get()) return;
     ULONGLONG t0 = GetTickCount64();
     std::wstring uri = BuildUserPictureDataUri();
-    if (uri.empty()) return;
     std::wstring js = L"(function(){ if (window.RPCN_setUserPicture) { window.RPCN_setUserPicture(\"" + uri + L"\"); return 'ok'; } return 'no-fn'; })();";
     g_browser->GetMainFrame()->ExecuteJavaScript(js, g_browser->GetMainFrame()->GetURL(), 0);
-    Log(L"InjectUserPicture sent (%llums)", GetTickCount64() - t0);
+    Log(L"InjectUserPicture sent (%llums, %s)", GetTickCount64() - t0, uri.empty() ? L"empty -> page uses placeholder" : L"real avatar");
 }
 
 static DWORD WINAPI PipeThreadProc(LPVOID)
@@ -781,9 +1597,15 @@ static DWORD WINAPI PipeThreadProc(LPVOID)
     for (;;)
     {
         HANDLE h = CreateFileW(kCpPipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
-        if (h == INVALID_HANDLE_VALUE) { Sleep(300); continue; }
+        if (h == INVALID_HANDLE_VALUE) { Sleep(g_warmMode ? 15 : 300); continue; }
         EnterCriticalSection(&g_pipeCs); g_pipe = h; LeaveCriticalSection(&g_pipeCs);
         Log(L"cp pipe connected");
+        if (g_warmMode)
+        {
+            // 告诉 CP 自己的 PID：CP 用它接管 ProbeKeeper/UnAdvise，而不是再 CreateProcess 一个冷宿主。
+            std::string hello = "WARM_HELLO " + std::to_string(GetCurrentProcessId()) + "\n";
+            PipeSendUtf8(hello);
+        }
         HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         char buf[1024]; std::string acc;
         for (;;)
@@ -812,6 +1634,13 @@ static DWORD WINAPI PipeThreadProc(LPVOID)
         CancelIoEx(h, nullptr);
         CloseHandle(ev);
         CloseHandle(h);
+        if (g_warmMode && !InterlockedCompareExchange(&g_warmClaimed, 0, 0) && !InterlockedCompareExchange(&g_coverMode, 0, 0))
+        {
+            // 预热尚未被认领时 LogonUI 重启/退出：保持隐藏现场，继续等下一个 CP 管道。
+            Log(L"warm: cp pipe gone while dormant -> keep preloaded, wait for next CP");
+            Sleep(15);
+            continue;
+        }
         Log(L"cp pipe disconnected -> host quit (CP/LogonUI gone)");
         if (g_hwnd && IsWindow(g_hwnd)) PostMessage(g_hwnd, WM_APP + 13, 0, 0);
         return 0;
@@ -844,18 +1673,21 @@ public:
         LeaveCriticalSection(&g_frameCs);
         LONG c = InterlockedIncrement(&g_paintCount);
         if (c == 1 || (c % 200) == 0) Log(L"OnPaint #%ld size=%dx%d dirty=%d", c, width, height, (int)dirtyRects.size());
-        // 首帧往往是纯黑（页面还没画出内容）：采样判断画面里是否有非黑像素（≥2%）后才显示窗口
-        if (!InterlockedCompareExchange(&g_shownSignal, 1, 1))
+        // 不在宿主侧额外盖等待黑幕：CEF 产出第一帧（即使只是页面的早期绘制阶段）就直接显示。
+        // 页面自身的样式和后续渲染继续正常进行；登录成功后的桌面渐显是另一套机制，不在这里处理。
+        if (InterlockedCompareExchange(&g_shownSignal, 1, 0) == 0)
         {
-            const unsigned char* p = (const unsigned char*)buffer;
-            size_t n = (size_t)width * height, nb = 0, tot = 0;
-            for (size_t i = 0; i < n; i += 97) { const unsigned char* q = p + i * 4; if ((int)q[0] + q[1] + q[2] > 36) nb++; tot++; }
-            if (tot > 0 && nb * 100 >= tot * 2 && g_hwnd && IsWindow(g_hwnd))
-            {
-                InterlockedExchange(&g_shownSignal, 1);
-                Log(L"OnPaint content ready (nonblack=%lu/%lu) -> show window", (unsigned long)nb, (unsigned long)tot);
-                PostMessage(g_hwnd, WM_APP + 12, 0, 0);
-            }
+            Log(L"OnPaint first frame #%ld -> reveal directly", c);
+            if (g_hwnd && IsWindow(g_hwnd)) PostMessage(g_hwnd, WM_APP + 12, 0, 0);
+        }
+        else if (g_warmMode && !g_shownFirstPaint &&
+                 InterlockedCompareExchange(&g_warmClaimed, 1, 1) &&
+                 InterlockedCompareExchange(&g_pageReadyForPaint, 1, 1) &&
+                 c == InterlockedCompareExchange(&g_readyPaintCount, 0, 0) + 1)
+        {
+            // ready 消息可能比对应的最终帧 OnPaint 早到；等下一帧真实像素进入 g_frame 再显示。
+            Log(L"warm: final frame OnPaint #%ld arrived -> reveal", c);
+            if (g_hwnd && IsWindow(g_hwnd)) PostMessage(g_hwnd, WM_APP + 12, 0, 0);
         }
         if (g_hwnd && IsWindow(g_hwnd)) InvalidateRect(g_hwnd, nullptr, FALSE);
         LogSlow(L"OnPaint", opT0, 300);
@@ -904,6 +1736,67 @@ public:
     {
         std::wstring msg = message.ToWString();
         InterlockedExchange(&g_pageAlive, 1);
+        if (msg.compare(0, 15, L"PHIGR_INTERNAL ") == 0)
+        {
+            std::wstring cmd = msg.substr(15);
+            while (!cmd.empty() && (cmd.back() == L'\r' || cmd.back() == L' ')) cmd.pop_back();
+            if (cmd == L"avatar-request")
+            {
+                Log(L"[internal] avatar-request -> inject user picture");
+                InjectUserPicture();   // 真实头像或空串（无头像时让页面立即使用占位图，不再空等）
+                return false;
+            }
+            if (cmd == L"ready")
+            {
+                LONG pc = InterlockedCompareExchange(&g_paintCount, 0, 0);
+                InterlockedExchange(&g_readyPaintCount, pc);
+                InterlockedExchange(&g_pageReadyForPaint, 1);
+                Log(L"[internal] page complete frame reported (paint #%ld)", pc);
+                if (g_warmMode)
+                {
+                    g_warmResumeLogged = false;
+                    if (!g_warmPreloaded && !g_warmClaimed)
+                    {
+                        if (!g_warmWarming)
+                        {
+                            g_warmWarming = true;
+                            Log(L"warm: first render ready -> warm up password-open layers while hidden");
+                            if (g_browser.get() && g_browser->GetMainFrame().get())
+                            {
+                                std::wstring js = L"window.RPCN_Warmup && window.RPCN_Warmup.start();";
+                                g_browser->GetMainFrame()->ExecuteJavaScript(js, g_browser->GetMainFrame()->GetURL(), 0);
+                            }
+                        }
+                    }
+                    else if (InterlockedCompareExchange(&g_warmClaimed, 0, 0) && g_hwnd && IsWindow(g_hwnd))
+                    {
+                        // 认领时如果头像有变化，页面会重新绘制；等 OnPaint 收到最后这一帧才显示。
+                        PostMessage(g_hwnd, WM_APP + 12, 0, 0);
+                    }
+                }
+                return false;
+            }
+            if (cmd == L"warmup-done")
+            {
+                if (g_warmMode && g_warmWarming && !g_warmClaimed)
+                {
+                    g_warmWarming = false;
+                    g_warmPreloaded = true;
+                    if (g_warmReadyEvent) SetEvent(g_warmReadyEvent);
+                    Log(L"warm: preload complete (layers warmed) -> renderer suspended, waiting for lock");
+                    if (g_browser.get() && g_browser->GetHost().get()) g_browser->GetHost()->WasHidden(true);
+                }
+                return false;
+            }
+            if (cmd == L"ready-pending")
+            {
+                InterlockedExchange(&g_pageReadyForPaint, 0);
+                Log(L"[internal] page is redrawing after the account avatar changed");
+                return false;
+            }
+            Log(L"[internal] unknown: %s", cmd.c_str());
+            return false;
+        }
         if (msg.compare(0, 10, L"PHIGR_MSG ") == 0)
         {
             std::wstring payload = msg.substr(10);
@@ -982,6 +1875,9 @@ public:
         // Winlogon 安全桌面上 DComp 设备创建失败（cef.log: GetGpuDriverOverlayInfo failed / IDCompositionDevice4 不支持），
         // 疑似导致首次导航卡死 30~150s；彻底关掉 DirectComposition 路径，只用纯软件根窗口渲染
         cmd->AppendSwitch("disable-direct-composition");
+        // 首屏直接读取安装目录里的原始 PNG（跳过 7.7MB base64 JS 资源的加载/解析）；
+        // 只服务受信任的本地锁屏页面，网络解析已在下面全部阻断。
+        cmd->AppendSwitch("allow-file-access-from-files");
         cmd->AppendSwitchWithValue("autoplay-policy", "no-user-gesture-required");
         // 切断 Chromium 启动期的后台联网/代理探测：Winlogon 会话里 WPAD 代理自动发现与组件更新
         // 的 SSL 重试会把首次渲染拖慢约 2 分 20 秒（日志 cef.log 里大量 handshake failed）
@@ -1001,7 +1897,12 @@ public:
         cmd->AppendSwitch("disable-renderer-backgrounding");
         cmd->AppendSwitch("disable-backgrounding-occluded-windows");
         cmd->AppendSwitch("metrics-recording-only");
-        cmd->AppendSwitchWithValue("disable-features", "Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,CalculateNativeWinOcclusion,InterestFeedContentSuggestions");
+        // 这是纯本地锁屏，不需要为网站预留空渲染进程，也不需要独立音频进程：
+        // 关掉备用 renderer 和 AudioService，音效/BGM 改由 browser 进程承载。
+        cmd->AppendSwitchWithValue("disable-features", "Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,CalculateNativeWinOcclusion,InterestFeedContentSuggestions,SpareRendererForSitePerProcess,AudioServiceOutOfProcess");
+        // 页面没有网络请求；让仍然存在的 NetworkService 在 browser 进程内运行，
+        // 不再额外常驻一个约 8~11MB 的 utility 进程（独立联网能力仍由上面的开关阻断）。
+        cmd->AppendSwitchWithValue("enable-features", "NetworkServiceInProcess2");
         Log(L"OnBeforeCommandLineProcessing (is_browser_type=%d)", process_type.empty() ? 1 : 0);
     }
     void OnContextInitialized() override
@@ -1012,7 +1913,7 @@ public:
         wi.SetAsWindowless(0);
         CefBrowserSettings bs;
         bs.background_color = CefColorSetARGB(255, 0, 0, 0);
-        bs.windowless_frame_rate = 20; // 锁屏 UI 限帧：软件渲染下 15fps 足够，显著降低 CPU 占用
+        bs.windowless_frame_rate = g_fps; // 锁屏 UI 限帧：来自 merged_ui/config.json；默认 auto=显示器最大刷新率（1~500）
         ULONGLONG tc = GetTickCount64();
         bool ok = CefBrowserHost::CreateBrowser(wi, new Client(g_rh), g_url, bs, nullptr, nullptr);
         Log(L"CreateBrowser ok=%d in %llums", ok ? 1 : 0, GetTickCount64() - tc);
@@ -1139,11 +2040,39 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             bi.bmiHeader.biPlanes = 1;
             bi.bmiHeader.biBitCount = 32;
             bi.bmiHeader.biCompression = BI_RGB;
-            SetDIBitsToDevice(hdc, 0, 0, (DWORD)g_fw, (DWORD)g_fh, 0, 0, 0, (UINT)g_fh, g_frame.data(), &bi, DIB_RGB_COLORS);
+            bool drewZoomed = false;
+            const unsigned char* drawSrc = g_frame.data();
+            ULONGLONG fxNow = GetTickCount64();
+            double redQ = g_wrongFxActive ? WrongFxRedAt(fxNow) : 0.0;
+            double revealAlpha = RevealFxAlphaAt(fxNow);
+            if (redQ > 0.0001 || revealAlpha < 0.9999)
+            {
+                g_fxFrame.resize(g_frame.size());
+                ApplyHostFrameFx(g_frame.data(), g_fxFrame.data(), g_fw, g_fh, redQ, revealAlpha);
+                drawSrc = g_fxFrame.data();
+            }
+            if (g_wrongFxActive)
+            {
+                double zoom = WrongFxZoomAt(fxNow);
+                int srcW = (int)(g_fw / zoom + 0.5);
+                int srcH = (int)(g_fh / zoom + 0.5);
+                if (srcW < g_fw && srcH < g_fh && srcW > 1 && srcH > 1)
+                {
+                    // 只放大、不缩小；中心取原画面中心，由 CEF 继续提供最新完整帧。
+                    int srcX = (g_fw - srcW) / 2;
+                    int srcY = (g_fh - srcH) / 2;
+                    SetStretchBltMode(hdc, COLORONCOLOR);
+                    int lines = StretchDIBits(hdc, 0, 0, g_fw, g_fh, srcX, srcY, srcW, srcH,
+                                              drawSrc, &bi, DIB_RGB_COLORS, SRCCOPY);
+                    drewZoomed = (lines > 0);
+                }
+            }
+            if (!drewZoomed)
+                SetDIBitsToDevice(hdc, 0, 0, (DWORD)g_fw, (DWORD)g_fh, 0, 0, 0, (UINT)g_fh, drawSrc, &bi, DIB_RGB_COLORS);
         }
         else
         {
-            // 页面还没画出内容：窗口先盖一层纯黑幕，避免露出系统原生登录界面
+            // CEF 尚未送来第一帧时的窗口底色（不是页面等待遮罩）；第一帧一到，上面就绘制真实页面内容。
             RECT rc; GetClientRect(hwnd, &rc);
             FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
         }
@@ -1177,6 +2106,11 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             std::wstring in = InputDesktopName();
             if (in == L"Winlogon") g_seenWinlogon = true;
+            // 睡眠中的预热实例只由 CP 的 WARM_SHOW 唤醒；不能按普通宿主的桌面监督逻辑自行显示/恢复。
+            if (g_warmMode && !InterlockedCompareExchange(&g_warmClaimed, 0, 0)) return 0;
+            // 已被认领、正在等头像/最终帧时也跳过恢复逻辑：否则会把挂起前的旧帧提前显示，或重复恢复渲染器。
+            // 真正显示由 WM_APP+12（complete frame ready）负责；显示后在该消息里清除 g_hiddenForUnlock。
+            if (g_warmMode && !g_shownFirstPaint) return 0;
             if (InterlockedCompareExchange(&g_coverMode, 0, 0))
             {
                 ULONGLONG now = GetTickCount64();
@@ -1229,6 +2163,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (!g_hiddenForUnlock)
                 {
                     g_hiddenForUnlock = true;
+                    StopRevealFade(hwnd);
                     ShowWindow(hwnd, SW_HIDE);
                     if (g_browser.get() && g_browser->GetHost().get()) g_browser->GetHost()->WasHidden(true);
                     Log(L"supervise: input desktop=%s -> left lock screen, hide + suspend", in.c_str());
@@ -1242,6 +2177,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (g_browser.get() && g_browser->GetHost().get()) g_browser->GetHost()->WasResized();
                 Log(L"supervise: input desktop=%s -> lock screen again, resume", in.c_str());
                 InjectUserPicture();   // 重新锁屏时重读一次账户头像（用户中途换过头像也能跟上）
+                StartRevealFade(hwnd);
                 ForceFocus();
                 return 0;
             }
@@ -1263,6 +2199,40 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             {
                 SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             }
+            return 0;
+        }
+        if (wp == kWrongFxTimerId)
+        {
+            ULONGLONG now = GetTickCount64();
+            if (!g_wrongFxActive || now - g_wrongFxStart >= kWrongFxDurationMs)
+            {
+                if (g_wrongFxActive)
+                {
+                    g_wrongFxActive = false;
+                    Log(L"wrong-fx: zoom pulse done (%llums)", now - g_wrongFxStart);
+                }
+                KillTimer(hwnd, kWrongFxTimerId);
+                if (IsWindow(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            return 0;
+        }
+        if (wp == kRevealFxTimerId)
+        {
+            ULONGLONG now = GetTickCount64();
+            if (!g_revealFxActive || now - g_revealFxStart >= kRevealFadeMs)
+            {
+                if (g_revealFxActive)
+                {
+                    g_revealFxActive = false;
+                    Log(L"reveal-fx: page fade-in done (%llums)", now - g_revealFxStart);
+                }
+                KillTimer(hwnd, kRevealFxTimerId);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            // 页面静止时 CEF 不会再送新帧；渐显期间由宿主 15ms 节拍用最后一帧完成合成，结束立即停表。
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         Log(L"WM_TIMER id=%d", (int)wp);
@@ -1291,14 +2261,21 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         QuitApp(L"cp pipe gone");
         return 0;
     case WM_APP + 12:
+        if (g_warmMode && !InterlockedCompareExchange(&g_warmClaimed, 0, 0)) return 0;
+        if (g_warmMode && (!InterlockedCompareExchange(&g_pageReadyForPaint, 0, 0) ||
+                           InterlockedCompareExchange(&g_paintCount, 0, 0) <= InterlockedCompareExchange(&g_readyPaintCount, 0, 0)))
+            return 0;
         if (!g_shownFirstPaint)
         {
             g_shownFirstPaint = true;
-            Log(L"content ready -> reveal");
+            Log(g_warmMode ? L"warm: claimed and complete frame ready -> reveal preloaded page"
+                           : L"first frame available -> reveal page directly");
             std::wstring in = InputDesktopName();
             if (in == L"Winlogon") g_seenWinlogon = true;
             if (!g_unlockedByCp && (!g_onWinlogon || in == L"Winlogon"))
             {
+                g_hiddenForUnlock = false;
+                StartRevealFade(hwnd);
                 ForceFocus();
             }
             else
@@ -1317,7 +2294,44 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (line)
         {
             Log(L"[cp->bridge] %s", line->c_str());
-            if (*line == L"UNLOCK")
+            if (g_warmMode && line->compare(0, 9, L"WARM_SHOW") == 0)
+            {
+                if (!g_shownFirstPaint)
+                {
+                    size_t tab = line->find(L'\t');
+                    if (tab != std::wstring::npos)
+                    {
+                        std::wstring uname = line->substr(tab + 1);
+                        if (!uname.empty()) g_userName = uname;
+                    }
+                    InterlockedExchange(&g_warmClaimed, 1);
+                    if (g_warmWarming)
+                    {
+                        g_warmWarming = false;
+                        g_warmPreloaded = true;
+                        Log(L"warm: early claim -> cancel hidden warm-up and restore resting page");
+                        if (g_browser.get() && g_browser->GetMainFrame().get())
+                        {
+                            std::wstring js = L"window.RPCN_Warmup && window.RPCN_Warmup.cancel();";
+                            g_browser->GetMainFrame()->ExecuteJavaScript(js, g_browser->GetMainFrame()->GetURL(), 0);
+                        }
+                    }
+                    g_hiddenForUnlock = true;
+                    g_seenWinlogon = true;
+                    if (g_warmPreloaded && g_browser.get() && g_browser->GetHost().get())
+                    {
+                        // 恢复被 WasHidden 挂起的渲染器；先不显示窗口，页面确认头像并产出最终帧后才 ForceFocus。
+                        g_browser->GetHost()->WasHidden(false);
+                        g_browser->GetHost()->WasResized();
+                        Log(L"warm: renderer resumed for claim");
+                    }
+                    // 强制再走一次头像确认：同一头像由页面立即回 ready；换了头像则等重绘后的下一帧。
+                    InterlockedExchange(&g_pageReadyForPaint, 0);
+                    Log(L"warm: claimed by CP for user=%s -> confirm avatar before reveal", g_userName.c_str());
+                    InjectUserPicture();
+                }
+            }
+            else if (*line == L"UNLOCK")
             {
                 // v34：CP 不再发送 UNLOCK（accept 后要留窗口盖住欢迎页）；即使收到也不隐藏，等 VERDICT accept 进入覆盖模式
                 Log(L"cp says UNLOCK (ignored in cover build, keep visible)");
@@ -1327,21 +2341,39 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 std::wstring kind = line->substr(8);
                 if (kind == L"wrong" || kind == L"accept")
                 {
+                    const bool showBootSplash = (kind == L"accept") ? TakeFirstBootSplash() : true;
                     if (g_browser.get() && g_browser->GetMainFrame().get())
                     {
-                        std::wstring js = L"window.__phigrVerdict && window.__phigrVerdict('" + kind + L"');";
+                        std::wstring js = L"window.__phigrVerdict && window.__phigrVerdict('" + kind + L"', "
+                                          + (showBootSplash ? L"true" : L"false") + L");";
                         g_browser->GetMainFrame()->ExecuteJavaScript(js, g_browser->GetMainFrame()->GetURL(), 0);
+                    }
+                    if (kind == L"wrong")
+                    {
+                        g_wrongFxActive = true;
+                        g_wrongFxStart = GetTickCount64();
+                        Log(L"wrong-fx: start on verdict (zoom 1.07 -> 1.00, 100ms hold + 1000ms curve)");
+                        // 不另外高频触发重绘：CEF 每个 OnPaint 已经会刷新窗口，只在脉冲结束时补一帧复位。
+                        SetTimer(hwnd, kWrongFxTimerId, (UINT)kWrongFxDurationMs + 20, nullptr);
+                        InvalidateRect(hwnd, nullptr, FALSE);
                     }
                     // v34 欢迎页覆盖：accept 后不再定时退出，保持置顶黑幕盖住原生“欢迎”页，
                     // 直到输入桌面切到用户桌面（timer 1004 检测）再自退。
                     if (kind == L"accept")
                     {
+                        StopRevealFade(hwnd);
+                        if (g_wrongFxActive)
+                        {
+                            g_wrongFxActive = false;
+                            KillTimer(hwnd, kWrongFxTimerId);
+                        }
                         if (InterlockedCompareExchange(&g_coverMode, 1, 0) == 0)
                         {
                             g_coverStart = GetTickCount64();
                             g_coverSwitchTick = 0;
                             Log(L"accept: welcome-cover mode ON (stay topmost black until input desktop leaves Winlogon)");
                             SetTimer(hwnd, 1005, 50, nullptr);
+                            LaunchDesktopFadeOverlay();
                         }
                     }
                 }
@@ -1359,6 +2391,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
 {
+    // 轻量桌面渐显辅助进程：必须在 CEF 子进程入口、单实例查杀、日志/窗口初始化之前分流，
+    // 否则它会被当作第二个 phigr_ui.exe 互相杀掉，或误初始化一份完整 CEF。
+    if (wcsstr(GetCommandLineW(), L" --fade-overlay"))
+    {
+        return RunDesktopFadeOverlay();
+    }
     g_t0 = GetTickCount64();
     ImmDisableIME(0);   // 宿主线程禁用 IME：密码页锁定英文直接输入，避免中文组字插入
     LogInit();
@@ -1374,8 +2412,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     };
     g_url = getArg(L"--url=");
     g_udf = getArg(L"--udf=");
+    std::wstring cfgPath = getArg(L"--config=");
     g_userName = getArg(L"--user=");   // CP 传入的默认登录用户名（用于读取该用户的 Windows 账户头像）
     while (!g_userName.empty() && (g_userName.back() == L'"' || g_userName.back() == L' ')) g_userName.pop_back();   // 防止 --user 是整段带引号参数的末尾
+    g_warmMode = wcsstr(cmd, L" --warm") != nullptr;
     std::wstring sec = getArg(L"--sec=");
     if (!sec.empty()) g_durMs = (ULONGLONG)wcstol(sec.c_str(), nullptr, 10) * 1000;
     if (g_udf.empty()) g_udf = L"C:\\ProgramData\\PhigrOSCP\\cef_udf";
@@ -1383,7 +2423,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     // 固定 profile 目录（不再每次 _pid）：冷启动创建全新资料库 + 开机磁盘冷会让 CEF 首次初始化拖到 60~90s。
     // 单实例改为“劝退旧实例再启动”，不会再出现两实例同目录冲突。
 
-    if (!wcsstr(GetCommandLineW(), L"--type=")) KillOtherInstances();
+    if (!wcsstr(GetCommandLineW(), L"--type="))
+    {
+        if (g_warmMode)
+        {
+            // 解锁后的新预热宿主与刚启动的桌面渐显 helper 同名（phigr_ui.exe）。
+            // 旧逻辑按映像名清掉全部同名进程，会把正在淡出的 helper 一并终止，导致桌面突然跳亮。
+            // 预热实例由守卫串行管理，无需查杀同名进程。
+            Log(L"warm: keep other instances untouched (protect desktop fade helper)");
+        }
+        else KillOtherInstances();
+    }
     // 子进程入口（CEF 多进程）
     CefMainArgs mainArgs(hInst);
     int exitCode = CefExecuteProcess(mainArgs, nullptr, nullptr);
@@ -1392,6 +2442,16 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     InitializeCriticalSection(&g_frameCs);
 
     wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    if (cfgPath.empty())
+    {
+        // 未传 --config 时按安装布局找：<root>\cef\phigr_ui.exe → <root>\merged_ui\config.json
+        std::wstring d = exe;
+        size_t sl = d.find_last_of(L"\\/");
+        if (sl != std::wstring::npos) d = d.substr(0, sl);
+        cfgPath = d + L"\\..\\merged_ui\\config.json";
+    }
+    LoadHostConfig(cfgPath);
+    AppendConfigToUrl();
     wchar_t desk[128] = L"?"; DWORD need = 0;
     GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, desk, sizeof(desk), &need);
     DWORD sid = 0; ProcessIdToSessionId(GetCurrentProcessId(), &sid);
@@ -1399,6 +2459,12 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     Log(L"phigr_ui start pid=%lu tid=%lu desktop=%s session=%lu dur=%llu url=%s udf=%s", GetCurrentProcessId(), g_mainTid, desk, sid, g_durMs, g_url.c_str(), g_udf.c_str());
 
     StartPipeThread();
+    if (g_warmMode)
+    {
+        g_warmReadyEvent = CreateEventW(nullptr, TRUE, FALSE, kWarmReadyEventName);
+        if (g_warmReadyEvent) ResetEvent(g_warmReadyEvent);
+        Log(L"warm: boot preloader started (hidden, no account claimed yet)");
+    }
     // 先建全屏窗口（OSR 结果贴到它上面），但先不显示：等 CEF 首帧 OnPaint 后才 ShowWindow + 抢焦点，
     // 这样加载慢的时候露出的仍是系统默认登录页，而不是黑窗/旧画面残留。
     WNDCLASSW wc = {};
@@ -1413,9 +2479,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
                              WS_POPUP, 0, 0, g_w, g_h, nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) { Log(L"CreateWindowExW failed err=%lu", GetLastError()); return 3; }
     ImmAssociateContext(g_hwnd, nullptr);   // 主窗不关联 IME 上下文
-    // 立刻置顶显示纯黑幕盖住系统原生登录界面；等页面画出内容（OnPaint 采样非黑）才露出画面。
-    // 黑幕期间也把键盘焦点抓在自己手里，避免误打到 LogonUI 自带的密码框里（会被当成正常解锁提交）。
-    // 但只有当输入桌面确实是 Winlogon（或测试模式）才显示：解锁后才被拉起的孤儿实例不能在用户桌面上弹黑幕/抢焦点。
+    // 立刻置顶显示宿主窗口并抓键盘焦点，避免误打到 LogonUI 自带的密码框里。
+    // CEF 一产出第一帧就直接贴上去，不等待头像/完整首帧，也不在宿主侧另加等待黑幕。
+    // 但只有当输入桌面确实是 Winlogon（或测试模式）才显示：解锁后才被拉起的孤儿实例不能在用户桌面上弹出/抢焦点。
+    if (g_warmMode)
+    {
+        g_hiddenForUnlock = true;
+        Log(L"warm: window created %dx%d hidden -> CEF/page preload in background", g_w, g_h);
+    }
+    else
     {
         std::wstring inDesk0 = InputDesktopName();
         if (!g_onWinlogon || inDesk0 == L"Winlogon")
@@ -1424,7 +2496,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
             ShowWindow(g_hwnd, SW_SHOW);
             UpdateWindow(g_hwnd);
             ForceFocus();
-            Log(L"window created %dx%d (black cover until content ready)", g_w, g_h);
+            Log(L"window created %dx%d (shown immediately; first CEF frame paints page directly)", g_w, g_h);
         }
         else
         {
@@ -1469,8 +2541,3 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
     TerminateProcess(GetCurrentProcess(), 0);
     return 0;
 }
-
-
-
-
-

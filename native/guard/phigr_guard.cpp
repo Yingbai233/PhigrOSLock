@@ -95,6 +95,175 @@ static bool ForegroundIsConsent()
     return isConsent;
 }
 
+// --------------------------- v38：后台预热宿主 ------------------------------
+// 开机后/每次解锁后，在仍在 Winlogon 桌面上的守卫进程里提前拉起一个隐藏的 phigr_ui --warm。
+// 它把 DLL、CEF、页面资源、账户头像和整个世界画布首帧都准备好，随后挂起渲染等锁屏。
+// CP 真正需要界面时直接接管它；守卫的黑幕只盖到唤醒后的完整页面可见为止。
+static HANDLE g_warmProc = nullptr;
+static ULONGLONG g_lastWarmAttempt = 0;
+static bool g_initialWarmConsidered = false;
+static ULONGLONG g_lastResidentCheck = 0;
+static bool g_backgroundResident = false;
+static bool g_backgroundResidentKnown = false;
+
+// merged_ui/config.json 的 backgroundResident。缺失、损坏或值不是 true 时默认关闭：
+// 宁可不预热，也不在用户没同意时长期保留几百 MB 的后台进程。
+static bool BackgroundResidentEnabled(const std::wstring& path)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char buf[16385] = {};
+    DWORD got = 0;
+    BOOL ok = ReadFile(h, buf, 16384, &got, nullptr);
+    CloseHandle(h);
+    if (!ok || !got) return false;
+    std::string json(buf, got);
+    const std::string key = "\"backgroundResident\"";
+    size_t p = 0;
+    while ((p = json.find(key, p)) != std::string::npos)
+    {
+        p += key.size();
+        while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n')) ++p;
+        if (p >= json.size() || json[p] != ':') continue;
+        ++p;
+        while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n')) ++p;
+        if (json.compare(p, 4, "true") == 0) return true;
+        if (json.compare(p, 5, "false") == 0) return false;
+    }
+    return false;
+}
+
+static std::wstring GuardFileUrl(const std::wstring& path)
+{
+    int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string u8(n > 0 ? n - 1 : 0, '\0');
+    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, &u8[0], n, nullptr, nullptr);
+    std::string out = "file:///";
+    for (unsigned char c : u8)
+    {
+        if (c == '\\') { out.push_back('/'); continue; }
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~' || c == '/' || c == ':') out.push_back((char)c);
+        else { char b[8]; sprintf_s(b, "%%%02X", (unsigned)c); out += b; }
+    }
+    return std::wstring(out.begin(), out.end());
+}
+
+static bool SameFileStamp(const std::wstring& a, const std::wstring& b)
+{
+    WIN32_FILE_ATTRIBUTE_DATA da = {}, db = {};
+    if (!GetFileAttributesExW(a.c_str(), GetFileExInfoStandard, &da) ||
+        !GetFileAttributesExW(b.c_str(), GetFileExInfoStandard, &db)) return false;
+    if ((da.dwFileAttributes | db.dwFileAttributes) & FILE_ATTRIBUTE_DIRECTORY) return false;
+    return da.nFileSizeLow == db.nFileSizeLow && da.nFileSizeHigh == db.nFileSizeHigh &&
+           da.ftLastWriteTime.dwLowDateTime == db.ftLastWriteTime.dwLowDateTime &&
+           da.ftLastWriteTime.dwHighDateTime == db.ftLastWriteTime.dwHighDateTime;
+}
+
+static void MaybeSpawnWarmHost(bool inLock)
+{
+    bool first = !g_initialWarmConsidered;
+    g_initialWarmConsidered = true;
+    if (g_warmProc && WaitForSingleObject(g_warmProc, 0) != WAIT_TIMEOUT)
+    {
+        CloseHandle(g_warmProc);
+        g_warmProc = nullptr;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (!g_lastResidentCheck || now - g_lastResidentCheck >= 1000)
+    {
+        g_lastResidentCheck = now;
+        wchar_t cfgGuardExe[MAX_PATH] = {};
+        if (GetModuleFileNameW(nullptr, cfgGuardExe, MAX_PATH))
+        {
+            std::wstring cfgDir = cfgGuardExe;
+            size_t sl = cfgDir.find_last_of(L"\\/");
+            size_t up = sl == std::wstring::npos ? std::wstring::npos : cfgDir.find_last_of(L"\\/", sl - 1);
+            if (up != std::wstring::npos)
+            {
+                std::wstring cfgRoot = cfgDir.substr(0, up);
+                cfgDir = cfgRoot;
+                bool enabled = BackgroundResidentEnabled(cfgRoot + L"\\merged_ui\\config.json");
+                if (!g_backgroundResidentKnown || enabled != g_backgroundResident)
+                    LogGuard(L"guard: backgroundResident=%s (config.json; default false)", enabled ? L"true" : L"false");
+                g_backgroundResident = enabled;
+                g_backgroundResidentKnown = true;
+            }
+        }
+    }
+    if (!g_backgroundResident)
+    {
+        // 用户解锁后把开关改成 false：隐藏且未被认领的预热实例已经没有用途，立即回收内存。
+        // 锁屏期间绝不主动杀，以免遇到正在使用的宿主。
+        if (g_warmProc && !inLock)
+        {
+            DWORD pid = GetProcessId(g_warmProc);
+            if (TerminateProcess(g_warmProc, 0))
+                LogGuard(L"guard: warm preloader stopped (backgroundResident=false, pid=%lu)", pid);
+            WaitForSingleObject(g_warmProc, 500);
+            CloseHandle(g_warmProc);
+            g_warmProc = nullptr;
+        }
+        return;
+    }
+    // 本守卫已经拉起的预热实例仍存活（可能尚在 CEF 初始化、窗口还未创建）：不能再拉第二个。
+    // 新实例启动时会清理旧宿主；若这里按固定间隔重复拉起，会不断杀掉自己刚预热到一半的进程。
+    if (g_warmProc) return;
+    // 已有正常宿主、已认领的宿主或上一任守卫留下的隐藏预热实例：都不重复拉起。
+    if (FindWindowW(kHostClass, nullptr)) return;
+    // 开机/服务启动时允许预热一次；之后只在用户桌面（已解锁）里为下一次锁屏补一个。
+    // 锁屏中预热进程被用户 ESC/返回或意外退出时不补拉，以免弹出用户已经退出的自定义界面。
+    if (!first && inLock) return;
+    if (g_lastWarmAttempt && now - g_lastWarmAttempt < 800) return;
+    g_lastWarmAttempt = now;
+
+    wchar_t guardExe[MAX_PATH] = {};
+    if (!GetModuleFileNameW(nullptr, guardExe, MAX_PATH)) return;
+    std::wstring dir = guardExe;
+    size_t sl = dir.find_last_of(L"\\/");
+    if (sl == std::wstring::npos) return;
+    dir = dir.substr(0, sl);                         // <root>\cef
+    std::wstring ui = dir + L"\\phigr_ui.exe";
+    if (GetFileAttributesW(ui.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    std::wstring root = dir;
+    size_t up = root.find_last_of(L"\\/");
+    if (up != std::wstring::npos) root = root.substr(0, up);   // <root>
+    // Prefer the mirror copied to the system NVMe by the installer. A cold boot
+    // otherwise has to page ~365 MB of CEF/page files in from a mechanical disk.
+    // Only use it when the binaries, page and libcef match the installed build.
+    std::wstring launchUi = ui, launchDir = dir, launchRoot = root;
+    const std::wstring fastRoot = L"C:\\ProgramData\\PhigrOSCP\\runtime_fast";
+    const std::wstring fastDir = fastRoot + L"\\cef";
+    const std::wstring fastUi = fastDir + L"\\phigr_ui.exe";
+    if (SameFileStamp(ui, fastUi) &&
+        SameFileStamp(root + L"\\merged_ui\\index.html", fastRoot + L"\\merged_ui\\index.html") &&
+        SameFileStamp(dir + L"\\libcef.dll", fastDir + L"\\libcef.dll") &&
+        SameFileStamp(dir + L"\\resources.pak", fastDir + L"\\resources.pak"))
+    {
+        launchUi = fastUi;
+        launchDir = fastDir;
+        launchRoot = fastRoot;
+        LogGuard(L"guard: warm preloader uses fast system-SSD runtime cache");
+    }
+    std::wstring url = GuardFileUrl(launchRoot + L"\\merged_ui\\index.html") + L"?lite=1";
+    std::wstring cmd = L"\"" + launchUi + L"\" --warm --sec=0 --url=" + url +
+                       L" --udf=C:\\ProgramData\\PhigrOSCP\\cef_udf5 --config=\"" +
+                       root + L"\\merged_ui\\config.json\"";
+    STARTUPINFOW si = {}; si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    // 守卫运行在 SYSTEM 的 WinSta0\Winlogon；子进程继承这一桌面，隐藏预热，用户桌面看不到。
+    BOOL ok = CreateProcessW(launchUi.c_str(), &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, launchDir.c_str(), &si, &pi);
+    if (ok)
+    {
+        g_warmProc = pi.hProcess;
+        CloseHandle(pi.hThread);
+        LogGuard(L"guard: warm preloader spawned pid=%lu (hidden on Winlogon, preparing next lock)", pi.dwProcessId);
+    }
+    else LogGuard(L"guard: warm preloader spawn failed err=%lu", GetLastError());
+}
+
 static LRESULT CALLBACK GuardWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     if (m == WM_ERASEBKGND) return 1;
@@ -173,6 +342,7 @@ static int GuardMain()
             LogGuard(L"guard: input desktop -> %s", inLock ? L"Winlogon" : L"other");
         }
         if (inLock) seenWinlogon = true;
+        MaybeSpawnWarmHost(inLock);
         if (!inLock && !bootDone)
         {
             MarkBootDone(&bootDone, seenWinlogon ? L"left Winlogon" : L"started outside Winlogon (post-boot)");

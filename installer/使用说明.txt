@@ -1,18 +1,40 @@
-PhigrOSLock 自定义登录界面 v36b（便携安装包）
-作者b站SeaSinvo
+PhigrOSLock 自定义登录界面 v36b 配置增强版（便携安装包）
+原始项目：SeaSinvo/PhigrOSLock（https://github.com/SeaSinvo/PhigrOSLock）
+原作者：SeaSinvo
+本安装包由 Yingbai233 基于上游 v36b 修改并维护，属于独立社区版本，不代表上游作者发布或认可。
+修改版沿用上游 MIT 许可证及第三方资源声明，详见发布包附带的 README.md 与 THIRD_PARTY_NOTICES.md。
+本包新增：分辨率 / 帧率 / 音乐 / 音效 / 后台常驻配置文件；默认帧率自动取显示器最大刷新率；自动分辨率上限 1920x1080；首屏等真实头像和完整画面就绪后再显示；登录成功后桌面平滑渐显。
 ================================================
 
 解压后的文件：
   install.bat    双击安装（会请求管理员权限）
   uninstall.bat  双击卸载（会请求管理员权限）
-  其余文件夹     安装所需的程序文件（请不要单独移动或删除）
+  payload\       安装所需的程序文件（安装时复制到 Program Files，请勿单独移动或删除）
 
 安装位置：
-  压缩包解压到哪个目录，就会安装到哪个目录。
+  默认安装到 C:\Program Files\PhigrOSLock（系统盘 SSD）。解压目录只是分发源，安装完成后可以删除；运行时不依赖解压目录，也不会在后台再复制一份运行库。
+
+安装后调整配置：
+  用记事本打开安装目录下的 merged_ui\config.json，保存后重新锁屏（或注销）即可生效，无需重新编译。
+  默认内容：
+  {
+    "resolution": "",
+    "fps": "auto",
+    "music": true,
+    "sfx": true,
+    "backgroundResident": false
+  }
+  resolution：留空 = 自动识别（lite 模式按屏幕实际像素，最高 1920x1080）；也可写 "1280x720"、"1600x900"、"1920x1080" 等。
+  fps："auto" 默认自动取显示器当前分辨率下的最大刷新率；也可写 1~500 的整数手动限制（如 60、120、240）。实际帧率受软件渲染性能限制，高刷屏上仍卡顿可先降低 resolution，或把 fps 设为 60 等较低值。
+  music：false 关闭循环背景音乐（不加载 bgm_data.js）。
+  sfx：false 关闭全部界面音效。
+  backgroundResident：默认 false，锁屏时才启动界面，只保留轻量守卫；改为 true 后解锁期间会保留预热好的隐藏界面，下次锁屏可直接显示，但后台会持续占用约 325–370MB 私有内存（随运行阶段波动）。解锁时改回 false 会自动回收预热进程。
+  安装包默认 false；需要秒显的机器请把安装目录下 merged_ui\config.json 的该项改为 true。
+  注意：重新运行 install.bat 会用 payload 里的 config.json 覆盖安装目录下已修改的 config.json，请先备份。
 
 install.bat 会做什么：
   1. 关闭正在运行的旧版本程序
-  2. 把程序文件复制到当前目录
+  2. 把运行文件和卸载脚本复制到 C:\Program Files\PhigrOSLock
   3. 启用 PhigrOSLock 自定义登录界面
   4. 关闭 Windows 自带的锁屏画面，让 Win+L 或开机直接进入自定义登录界面
   5. 确认系统桌面能够正常启动
@@ -24,11 +46,12 @@ uninstall.bat 会做什么：
   2. 移除开机启动保护
   3. 移除自定义登录界面
   4. 恢复 Windows 默认锁屏和登录设置
-  5. 清理安装时复制的程序文件
+  5. 清理安装时复制的程序文件（包含 config.json）
   6. 检查卸载是否完成
 
 使用提示：
   - 登录密码就是原来的 Windows 账户密码，登录流程与系统一致。
-  - 安装完成后不要移动或删除当前文件夹，否则自定义界面可能无法正常显示。
+  - 安装完成后不要移动或删除 C:\Program Files\PhigrOSLock，否则自定义界面可能无法正常显示。
   - 如果想回到 Windows 原生登录界面，在自定义界面点击「返回」，或按 Esc / F12 / Alt+F4，本次会退出自定义界面。
-  - 卸载请双击同目录的 uninstall.bat，卸载完成后按 Win+L 或注销确认效果。
+  - 卸载请双击 C:\Program Files\PhigrOSLock\uninstall.bat（也可运行安装包中的 uninstall.bat），完成后按 Win+L 或注销确认效果。
+  - 卸载会清理程序文件、配置和头像缓存；保留安装包即可随时重新安装。
