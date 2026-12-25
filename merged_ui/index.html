@@ -362,6 +362,15 @@
         transform:skewX(-20deg); transform-origin:50% 50%; will-change:transform, opacity;
     }
 </style>
+<!-- 首屏需要的中文字体在解析 DOM、首次排版前就开始取，不从耗时较长的背景世界初始化后面排队。 -->
+<script>
+if (document.fonts && document.fonts.load){
+    try {
+        document.fonts.load('16px "CustomFont"', 'PhigrOS');
+        document.fonts.load('27px "SaturnHybridRegular"', 'Powered by PhigrOS');
+    } catch(e){}
+}
+</script>
 </head>
 <body>
 
@@ -475,10 +484,10 @@
   </div>
 </div>
 
-<audio id="audioOpen" src="assets/open_password.wav" preload="auto"></audio>
-<audio id="audioWrong" src="assets/wrong_password.wav" preload="auto"></audio>
-<audio id="audioCorrect" src="assets/correct_password.wav" preload="auto"></audio>
-<audio id="audioTap" src="assets/Tap3.wav" preload="auto"></audio>
+<audio id="audioOpen" src="assets/open_password.wav" preload="none"></audio>
+<audio id="audioWrong" src="assets/wrong_password.wav" preload="none"></audio>
+<audio id="audioCorrect" src="assets/correct_password.wav" preload="none"></audio>
+<audio id="audioTap" src="assets/Tap3.wav" preload="none"></audio>
 
 
 <!-- 贴图由 assets/resources.js 提供（tools/pack_assets.py 从 assets/ 打包成 data URI，双击 file:// 即可运行） -->
@@ -1181,6 +1190,20 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         }
     }
 
+    // 音效不参与第一张可见画面；等首帧真正提交后再按原标签的 auto 语义预载，
+    // 避免 1.3MB WAV 在冷启动时抢占字体/首屏贴图的 CPU 与磁盘。点击时的 play() 仍会自行加载。
+    var sfxWarmScheduled = false;
+    function RPCN_warmSfxAfterFirstFrame(){
+        if (sfxWarmScheduled) return;
+        sfxWarmScheduled = true;
+        ['audioOpen', 'audioWrong', 'audioCorrect', 'audioTap'].forEach(function(id){
+            var a = document.getElementById(id);
+            if (!a) return;
+            a.preload = 'auto';
+            try { a.load(); } catch(e){}
+        });
+    }
+
     /* ===================== 最终合成渲染 ===================== */
     function RPCN_doRender(){
         renderRequested = false;
@@ -1236,6 +1259,8 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         if (RPCN_bootReady && !RPCN_readySent){
             RPCN_readySent = true;
             console.log('PHIGR_INTERNAL ready');
+            setTimeout(RPCN_warmSfxAfterFirstFrame, 0);
+            if (window.RPCN_onFirstFrameReady) window.RPCN_onFirstFrameReady();
         }
     }
 
@@ -2310,6 +2335,8 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
     function hostWrong(){ triggerWrong(); }
     function hostAccept(){
         clearCloseTimers(); clearWrongTimers(); cancelWrongAnim();
+        // 正确密码已经确认：立刻取消仍在进行的不可见开屏预演，不等 1s 黑幕/宿主通知再取消。
+        if (window.RPCN_SplashWarmup) window.RPCN_SplashWarmup.cancel();
         playSfx(audio.correct);
         closeTimers.push(setTimeout(function(){
             closePanel(1);
@@ -2664,31 +2691,16 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             }
         }
     }
-    var spStartPerf = 0, spLastTick = 0, spNextPaint = 0, spClockMs = 0, spStarted = false, spWarming = false, spWarmRaf = 0;
+    var spStartPerf = 0, spStarted = false, spWarming = false, spWarmRaf = 0;
     var spPrepRaf = 0, spPrepActive = false;
-    // 冷启动开屏由宿主提前降到不超过48Hz（240Hz面板正好每5个节拍一帧），少两成软件合成。
-    // 页面仍用截止时刻调度：若环境只能给60Hz，就在60Hz的rAF里均匀输出48帧，不改变动画速度。
-    var SP_FRAME_MS = 1000 / 48;
-    // 繁忙造成长帧时，动画时钟最多前进40ms（不到48Hz下的两帧）；恢复后接着走，不一次跳过整段。
-    var SP_MAX_TICK_MS = 40;
+    // 可见开屏直接跟随浏览器交给页面的真实 rAF 时间戳，保留完整帧率，不降帧也不修改动画时钟。
     function spTick(now){
         if (!spStarted) return;
-        var dt = now - spLastTick;
-        spLastTick = now;
-        if (dt > 0) spClockMs += Math.min(dt, SP_MAX_TICK_MS);
-        // 累积的是截止时刻（不是“上次绘制+间隔”）：持续偏低时能自动追回，不会永久变成30Hz。
-        // 2.5ms小额容差吸收rAF时间戳抖动；落后超过一帧才重置，避免卡顿后补画一串旧帧。
-        if (spNextPaint === 0 || now + 2.5 >= spNextPaint) {
-            spRender(spClockMs / 1000);
-            if (spNextPaint === 0) spNextPaint = now + SP_FRAME_MS;
-            else {
-                spNextPaint += SP_FRAME_MS;
-                if (spNextPaint <= now) spNextPaint = now + SP_FRAME_MS;
-            }
-        }
+        spRender((now - spStartPerf) / 1000);
         requestAnimationFrame(spTick);
     }
     // 仅由隐藏预热调用：在不可见窗口里走一遍完整入场和一轮进度条摆动，不写 splash-start。
+    var SP_WARM_FRAME_MS = 1000 / 48;   // 只用于不可见的预演抽样，不参与可见开屏
     function spWarmupRun(done){
         if (spWarming || spStarted) return false;
         spPrepReset();
@@ -2702,7 +2714,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             var elapsed = now - warmStart;
             if (warmNext === 0 || now + 0.5 >= warmNext) {
                 spRender(elapsed / 1000);
-                warmNext = now + SP_FRAME_MS;
+                warmNext = now + SP_WARM_FRAME_MS;
             }
             if (elapsed >= warmDuration) {
                 spWarming = false;
@@ -2787,7 +2799,6 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         spFit();
         window.addEventListener('resize', spFit);
         spRoot.classList.add('on');
-        spNextPaint = 0;
         // 开屏已完全盖住锁屏页；移除下面的 WebGL/视差/黑幕合成层，后续只绘制开屏本身。
         stage.style.display = 'none';
         blackout.style.display = 'none';
@@ -2797,8 +2808,6 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         if (errLayer) errLayer.style.display = 'none';
         spRender(0);
         spStartPerf = performance.now();
-        spLastTick = spStartPerf;
-        spClockMs = 0;
         console.log('[Event] Splash_Start');
         console.log('PHIGR_MSG ' + JSON.stringify({ type: 'splash-start' }));
         requestAnimationFrame(spTick);
@@ -2841,6 +2850,8 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             blackout.style.pointerEvents = 'auto';
             blackout.style.opacity = '1';
             if (window.RPCN_Audio) window.RPCN_Audio.fadeOut();
+            // BGM 音量已开始渐隐；淡完后挂起 WebAudio，不让听不见的循环混音和开屏/桌面渐显争用 CPU。
+            if (window.RPCN_Audio && window.RPCN_Audio.quiet) window.RPCN_Audio.quiet();
             setTimeout(function(){
                 console.log('[Event] accept');
                 window.dispatchEvent(new CustomEvent('accept'));
@@ -2952,7 +2963,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             return;
         }
         // bgm_data.js 延迟加载（首屏显示后再注入，约 1.55MB 不进首屏关键路径）；加载完若此前已请求播放则自动开始
-        var ctx = null, lp = null, gain = null, buf = null, src = null, started = false, decoding = false, b64buf = null;
+        var ctx = null, lp = null, gain = null, buf = null, src = null, started = false, decoding = false, b64buf = null, quietTimer = 0;
         var wantStart = false, bgmReq = false;
         function b64ToBuf(b64){
             var bin = atob(b64), len = bin.length, u8 = new Uint8Array(len);
@@ -3019,6 +3030,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         }
         function restore(){   // 唤醒后把 BGM 音量淡回来（fadeOut 之后 start 因 started 直接 return，不会重新出声）
             if (!ctx || !gain) return;
+            if (quietTimer){ clearTimeout(quietTimer); quietTimer = 0; }
             try { if (ctx.state === 'suspended') ctx.resume(); } catch(e){}
             var t = ctx.currentTime;
             try {
@@ -3027,7 +3039,15 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
                 gain.gain.linearRampToValueAtTime(RUNTIME.bgmVolume, t + 0.4);
             } catch(e){ gain.gain.value = RUNTIME.bgmVolume; }
         }
-        window.RPCN_Audio = { start: start, setLowpass: setLowpass, fadeOut: fadeOut, restore: restore };
+        function quiet(){   // 渐隐结束（0.8s）后再挂起；保留 buffer 和节点，退出/唤醒路径不需要重建音频。
+            if (quietTimer) clearTimeout(quietTimer);
+            quietTimer = setTimeout(function(){
+                quietTimer = 0;
+                if (!ctx || !started || ctx.state !== 'running') return;
+                try { var p = ctx.suspend(); if (p && p.catch) p.catch(function(){}); } catch(e){}
+            }, 900);
+        }
+        window.RPCN_Audio = { start: start, setLowpass: setLowpass, fadeOut: fadeOut, restore: restore, quiet: quiet };
         function loadBgm(){
             if (bgmReq) return;
             bgmReq = true;
@@ -3037,16 +3057,24 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             s.onerror = function(){ bgmReq = false; };
             document.head.appendChild(s);
         }
-        // 首屏画出来之后再拉 BGM（不阻塞加载）
-        setTimeout(loadBgm, 1200);
-        // backgroundResident=false 的冷启动没有隐藏宿主可做预热。等首屏稳定后借浏览器空闲
-        // 做一次短促的开屏准备，让首登时的字形、位图和变换层不必全在可见首帧里临时建立。
-        setTimeout(function(){
-            if (!window.RPCN_SplashWarmup || (window.RPCN_RUNTIME && window.RPCN_RUNTIME.warmMode)) return;
-            var runPrep = function(){ window.RPCN_SplashWarmup && window.RPCN_SplashWarmup.prepare(); };
-            if (window.requestIdleCallback) window.requestIdleCallback(runPrep, { timeout: 1800 });
-            else runPrep();
-        }, 1500);
+        // 以真正的首张完整页面就绪为起点，而不是脚本开始执行后的固定秒数：冷启动再慢，
+        // BGM 解码和开屏预演也不会抢在首页之前启动；首屏就绪本身不受这些任务影响。
+        var afterPaintStarted = false;
+        window.RPCN_onFirstFrameReady = function(){
+            if (afterPaintStarted) return;
+            afterPaintStarted = true;
+            setTimeout(loadBgm, 300);
+            // backgroundResident=false 没有隐藏宿主。等完整首屏已经稳定，再借浏览器空闲
+            // 做一次短促的开屏准备，让首登时的字形、位图和变换层不必全在可见首帧里临时建立。
+            setTimeout(function(){
+                if (!window.RPCN_SplashWarmup || (window.RPCN_RUNTIME && window.RPCN_RUNTIME.warmMode)) return;
+                var runPrep = function(){ window.RPCN_SplashWarmup && window.RPCN_SplashWarmup.prepare(); };
+                if (window.requestIdleCallback) window.requestIdleCallback(runPrep, { timeout: 1800 });
+                else runPrep();
+            }, 1200);
+        };
+        // 异常页面（例如无 WebGL）也要保留原有背景音乐能力；正常路径不会走到这个兜底。
+        setTimeout(function(){ if (!afterPaintStarted) window.RPCN_onFirstFrameReady(); }, 3500);
         function unlock(){
             start();
             if (ctx && ctx.state === 'suspended'){ try { ctx.resume(); } catch(e){} }

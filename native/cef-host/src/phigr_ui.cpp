@@ -23,6 +23,8 @@
 #include <tlhelp32.h>
 #include <dbghelp.h>
 #include <psapi.h>
+#include <d3d11.h>
+#include <dcomp.h>
 #include "include/cef_load_handler.h"
 #include "include/cef_render_handler.h"
 #include "include/cef_parser.h"
@@ -39,15 +41,14 @@ static std::wstring g_udf;
 static const int kMaxFps = 500;     // 与页面 config.json 的允许上限保持一致（CEF 160 已取消旧的 60fps 限制）
 static int g_hostHz = 60;           // 当前显示模式支持的最高刷新率（Win32 枚举显示模式；自动帧率用）
 static int g_fps = 60;              // 实际 OSR 帧率上限：fps="auto" → g_hostHz，数字 → 显式值，限制 1~kMaxFps
-// 首次开机的加载开屏只做缓慢的位移/淡入淡出。48Hz 在240Hz面板上恰好每5个屏幕节拍一帧，
-// 比60Hz少两成完整的软件光栅、IPC拷贝和GDI贴屏；留在开机最繁忙阶段的余量比多追12帧重要。
-static const int kSplashMaxFps = 48;
-static LONG g_splashBudgetLog = 0;
 static std::wstring g_cfgQuery;     // "phigr_cfg=...&phigr_hz=<detected>"，追加到 g_url 交给页面
 static PhigrConfig g_hostIni;       // config.ini（宿主模式主配置）
 static bool g_useIni = false;
 static CefRefPtr<CefBrowser> g_browser;
 static std::vector<unsigned char> g_frame;
+// 帧发布暂存区：先在锁外复制新帧，再只在 g_frameCs 内交换两张缓冲。
+// OnPaint 与 WM_PAINT 都在 CEF UI 线程；这里只缩小锁范围、保持完整帧发布，不改变帧内容或 GDI 输出。
+static std::vector<unsigned char> g_frameBack;
 static std::vector<unsigned char> g_fxFrame;   // 错误脉冲时在宿主侧叠加红幕的帧缓冲（不写回 CEF 帧）
 static int g_fw = 0, g_fh = 0;
 static CRITICAL_SECTION g_frameCs;
@@ -417,51 +418,6 @@ static void LogSlow(const wchar_t* what, ULONGLONG t0, ULONGLONG thrMs)
 {
     ULONGLONG d = GetTickCount64() - t0;
     if (d > thrMs) Log(L"%s slow %llums", what, d);
-}
-
-// 密码正确到开场帧之间还有淡出/系统切换，不能等到收到 Splash_Start 才降帧；
-// 从 VERDICT accept 起就让渲染器按开屏预算出帧，Splash_Start 再调用一次是幂等的。
-static void ApplySplashFrameBudget(CefRefPtr<CefBrowser> browser, const wchar_t* cause)
-{
-    if (!browser.get() || !browser->GetHost().get()) return;
-    // 只设置一次；重复调用SetWindowlessFrameRate可能让帧源重新起拍，正好在开屏首帧造成停顿。
-    if (InterlockedCompareExchange(&g_splashBudgetLog, 1, 0) != 0) return;
-    int fps = g_fps > 0 ? g_fps : 60;
-    if (fps > kSplashMaxFps) fps = kSplashMaxFps;
-    browser->GetHost()->SetWindowlessFrameRate(fps);
-    Log(L"splash: renderer frame budget %d Hz from %s (display %d Hz, configured %d Hz)",
-        fps, cause, g_hostHz, g_fps);
-}
-
-// 真实首次登录时 LogonUI/Shell/桌面组件会在同一小段时间集中抢占普通优先级进程。
-// 仅在宿主最后一次展示期间临时抬高本进程及已创建的浏览器子进程，不改成实时优先级，也不恢复。
-static void RaiseSplashPriority()
-{
-    static bool raised = false;
-    if (raised) return;
-    raised = true;
-    DWORD me = GetCurrentProcessId();
-    BOOL selfOk = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-    // CEF的帧定时器、系统切换和本进程最后的退出计时都在这几秒内；1ms精度避免15.6ms默认节拍引入额外抖动。
-    timeBeginPeriod(1);
-    int children = 0, raisedChildren = 0;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap != INVALID_HANDLE_VALUE)
-    {
-        PROCESSENTRY32W pe = {}; pe.dwSize = sizeof(pe);
-        if (Process32FirstW(snap, &pe)) do
-        {
-            if (pe.th32ParentProcessID != me) continue;
-            ++children;
-            HANDLE hp = OpenProcess(PROCESS_SET_INFORMATION, FALSE, pe.th32ProcessID);
-            if (!hp) continue;
-            if (SetPriorityClass(hp, HIGH_PRIORITY_CLASS)) ++raisedChildren;
-            CloseHandle(hp);
-        } while (Process32NextW(snap, &pe));
-        CloseHandle(snap);
-    }
-    Log(L"splash: temporary HIGH priority self=%d children=%d/%d err=%lu",
-        (int)selfOk, raisedChildren, children, selfOk ? 0UL : GetLastError());
 }
 
 static void QuitApp(const wchar_t* why)
@@ -842,44 +798,231 @@ static void PumpFadeMessages()
     }
 }
 
+// v38：渐显不再由辅助进程逐帧改 USER32 透明度。旧路径在开机繁忙时会被调度，
+// 真实登录日志里 900ms 只有 141 次透明度变化、6 个 >=12ms 的长间隔。
+// 这里把纯黑表面交给 DirectComposition，只提交一次三次缓动动画；之后由 DWM
+// 合成器按显示器刷新节拍自行插值，辅助进程不再参与每一帧。任何一步失败都回退旧路径。
+static const wchar_t* kFadeDcompClass = L"PhigrOSDesktopFadeDComp";
+
+struct DcompFadeObjects
+{
+    HWND hwnd = nullptr;
+    ID3D11Device* d3d = nullptr;
+    ID2D1Device* d2d = nullptr;
+    IDCompositionDevice* device = nullptr;
+    IDCompositionTarget* target = nullptr;
+    IDCompositionVisual* visual = nullptr;
+    IDCompositionSurface* surface = nullptr;
+    IDCompositionEffectGroup* effect = nullptr;
+    IDCompositionAnimation* opacity = nullptr;
+
+    void Destroy()
+    {
+        if (opacity) { opacity->Release(); opacity = nullptr; }
+        if (effect) { effect->Release(); effect = nullptr; }
+        if (surface) { surface->Release(); surface = nullptr; }
+        if (visual) { visual->Release(); visual = nullptr; }
+        if (target) { target->Release(); target = nullptr; }
+        if (device) { device->Release(); device = nullptr; }
+        if (d2d) { d2d->Release(); d2d = nullptr; }
+        if (d3d) { d3d->Release(); d3d = nullptr; }
+        if (hwnd)
+        {
+            if (IsWindow(hwnd)) DestroyWindow(hwnd);
+            hwnd = nullptr;
+        }
+    }
+};
+
+static LRESULT CALLBACK FadeDcompWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static bool PrepareDcompFade(DcompFadeObjects& o, HINSTANCE hi, int vx, int vy, int vw, int vh)
+{
+    const wchar_t* stage = L"register-class";
+    WNDCLASSEXW wc = {};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = FadeDcompWndProc;
+    wc.hInstance = hi;
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+    wc.lpszClassName = kFadeDcompClass;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+    {
+        Log(L"fade: DComp RegisterClassExW failed err=%lu -> layered GDI fallback", GetLastError());
+        return false;
+    }
+
+    // WS_EX_NOREDIRECTIONBITMAP：窗口自身没有 GDI 背景，画面完全由下面的合成 visual 提供。
+    // 鼠标点击由 WM_NCHITTEST=HTTRANSPARENT 穿透，不抢焦点。
+    o.hwnd = CreateWindowExW(
+        WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        kFadeDcompClass, L"PhigrOS Desktop Fade", WS_POPUP,
+        vx, vy, vw, vh, nullptr, nullptr, hi, nullptr);
+    if (!o.hwnd)
+    {
+        Log(L"fade: DComp CreateWindowExW failed err=%lu -> layered GDI fallback", GetLastError());
+        o.Destroy();
+        return false;
+    }
+
+    stage = L"d3d11-device";
+    D3D_FEATURE_LEVEL gotLevel = D3D_FEATURE_LEVEL_11_0;
+    const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
+    const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &o.d3d, &gotLevel, nullptr);
+    if (FAILED(hr))
+    {
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &o.d3d, &gotLevel, nullptr);
+    }
+    if (FAILED(hr) || !o.d3d)
+    {
+        Log(L"fade: DComp D3D11CreateDevice failed hr=0x%08lx -> layered GDI fallback", (unsigned long)hr);
+        o.Destroy();
+        return false;
+    }
+
+    stage = L"dxgi-query";
+    IDXGIDevice* dxgiDevice = nullptr;
+    hr = o.d3d->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxgiDevice);
+    if (FAILED(hr) || !dxgiDevice) goto failed;
+    // 表面要用 ID2D1DeviceContext 绘制，DirectComposition 设备必须由关联的 D2D 设备创建；
+    // 直接传 D3D 设备虽然能建对象，但 BeginDraw 会返回 E_INVALIDARG。
+    stage = L"d2d-device";
+    hr = D2D1CreateDevice(dxgiDevice, nullptr, &o.d2d);
+    if (SUCCEEDED(hr) && o.d2d)
+    {
+        stage = L"dcomp-device";
+        hr = DCompositionCreateDevice2(o.d2d, __uuidof(IDCompositionDevice), (void**)&o.device);
+    }
+    dxgiDevice->Release();
+    if (FAILED(hr) || !o.device) goto failed;
+    stage = L"target";
+    hr = o.device->CreateTargetForHwnd(o.hwnd, TRUE, &o.target);
+    if (FAILED(hr) || !o.target) goto failed;
+    stage = L"visual";
+    hr = o.device->CreateVisual(&o.visual);
+    if (FAILED(hr) || !o.visual) goto failed;
+    stage = L"surface";
+    hr = o.device->CreateSurface((UINT)vw, (UINT)vh, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &o.surface);
+    if (FAILED(hr) || !o.surface) goto failed;
+    {
+        // 在合成表面上铺一层不透明纯黑；alpha 由 visual 的 opacity 动画统一控制。
+        const RECT rect = { 0, 0, vw, vh };
+        POINT offset = { 0, 0 };
+        ID2D1DeviceContext* dc = nullptr;
+        stage = L"surface-begindraw";
+        hr = o.surface->BeginDraw(&rect, __uuidof(ID2D1DeviceContext), (void**)&dc, &offset);
+        if (FAILED(hr) || !dc) goto failed;
+        const D2D1_COLOR_F black = { 0.0f, 0.0f, 0.0f, 1.0f };
+        dc->Clear(black);
+        dc->Release();
+        stage = L"surface-enddraw";
+        hr = o.surface->EndDraw();
+        if (FAILED(hr)) goto failed;
+    }
+    stage = L"set-content";
+    hr = o.visual->SetContent(o.surface);
+    if (FAILED(hr)) goto failed;
+    stage = L"effect-group";
+    hr = o.device->CreateEffectGroup(&o.effect);
+    if (FAILED(hr) || !o.effect) goto failed;
+    stage = L"effect-opacity";
+    hr = o.effect->SetOpacity(1.0f);
+    if (FAILED(hr)) goto failed;
+    stage = L"visual-effect";
+    hr = o.visual->SetEffect(o.effect);
+    if (FAILED(hr)) goto failed;
+    stage = L"set-root";
+    hr = o.target->SetRoot(o.visual);
+    if (FAILED(hr)) goto failed;
+    stage = L"commit";
+    hr = o.device->Commit();
+    if (FAILED(hr)) goto failed;
+    Log(L"fade: DirectComposition surface ready %dx%d at (%d,%d)", vw, vh, vx, vy);
+    return true;
+
+failed:
+    Log(L"fade: DirectComposition setup failed at %s hr=0x%08lx -> layered GDI fallback", stage, (unsigned long)hr);
+    o.Destroy();
+    return false;
+}
+
 static int RunDesktopFadeOverlay()
 {
     LogInit();
-    Log(L"fade: helper start desktop-process (GDI, no CEF)");
+    Log(L"fade: helper start desktop-process (no CEF)");
     // 仅用于本地回归：跳过桌面切换/Shell 等待，立即演示淡出（真实宿主永远不带这个参数）。
     const bool selfTest = wcsstr(GetCommandLineW(), L" --fade-test") != nullptr;
+    // 仅用于本地回归：强制旧分层窗口回退，验证备用实现没有被改坏（真实宿主永远不带）。
+    const bool forceGdi = wcsstr(GetCommandLineW(), L" --fade-gdi") != nullptr;
     HINSTANCE hi = GetModuleHandleW(nullptr);
-    WNDCLASSEXW wc = {};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = FadeOverlayWndProc;
-    wc.hInstance = hi;
-    wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
-    wc.lpszClassName = kFadeOverlayClass;
-    RegisterClassExW(&wc);   // 本进程独立实例，注册失败只会是极端资源问题
+
+    typedef HRESULT (WINAPI *DwmFlushFn)();
+    typedef HRESULT (WINAPI *DwmIsCompositionEnabledFn)(BOOL*);
+    HMODULE dwmLib = LoadLibraryW(L"dwmapi.dll");
+    DwmFlushFn dwmFlush = dwmLib ? (DwmFlushFn)GetProcAddress(dwmLib, "DwmFlush") : nullptr;
+    DwmIsCompositionEnabledFn dwmIsEnabled = dwmLib ? (DwmIsCompositionEnabledFn)GetProcAddress(dwmLib, "DwmIsCompositionEnabled") : nullptr;
+    BOOL compositionOn = TRUE;
+    if (dwmIsEnabled && FAILED(dwmIsEnabled(&compositionOn))) compositionOn = TRUE;
 
     int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
     int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
     int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
     int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     if (vw <= 0 || vh <= 0) { vx = 0; vy = 0; vw = GetSystemMetrics(SM_CXSCREEN); vh = GetSystemMetrics(SM_CYSCREEN); }
-    HWND hwnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-        kFadeOverlayClass, L"PhigrOS Desktop Fade", WS_POPUP,
-        vx, vy, vw, vh, nullptr, nullptr, hi, nullptr);
-    if (!hwnd)
+
+    DcompFadeObjects comp;
+    bool useDcomp = compositionOn && !forceGdi && PrepareDcompFade(comp, hi, vx, vy, vw, vh);
+    HWND hwnd = nullptr;
+    if (useDcomp)
     {
-        Log(L"fade: CreateWindowExW FAILED err=%lu", GetLastError());
-        return 2;
+        hwnd = comp.hwnd;
+        // 合成表面已是全黑并提交，再显示窗口：桌面切换前绝不先露出桌面。
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        PumpFadeMessages();
     }
-    // 先设置全黑再显示：在桌面切换前额外一层保险，切换瞬间绝不会先闪出桌面。
-    SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    UpdateWindow(hwnd);
-    PumpFadeMessages();
+    else
+    {
+        static const wchar_t* kGdiFadeClass = L"PhigrOSDesktopFadeOverlay";
+        WNDCLASSEXW wc = {};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = FadeOverlayWndProc;
+        wc.hInstance = hi;
+        wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        wc.lpszClassName = kGdiFadeClass;
+        RegisterClassExW(&wc);   // 本进程独立实例，注册失败只会是极端资源问题
+        hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+            kGdiFadeClass, L"PhigrOS Desktop Fade", WS_POPUP,
+            vx, vy, vw, vh, nullptr, nullptr, hi, nullptr);
+        if (!hwnd)
+        {
+            Log(L"fade: CreateWindowExW FAILED err=%lu", GetLastError());
+            if (dwmLib) FreeLibrary(dwmLib);
+            return 2;
+        }
+        // 先设置全黑再显示：在桌面切换前额外一层保险，切换瞬间绝不会先闪出桌面。
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(hwnd, HWND_TOPMOST, vx, vy, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        UpdateWindow(hwnd);
+        PumpFadeMessages();
+    }
     ULONGLONG t0 = GetTickCount64();
-    Log(L"fade: overlay shown %dx%d at (%d,%d), waiting for desktop switch", vw, vh, vx, vy);
+    Log(L"fade: overlay shown %dx%d at (%d,%d) [%s], waiting for desktop switch", vw, vh, vx, vy, useDcomp ? L"DirectComposition" : L"layered GDI fallback");
 
     if (selfTest)
     {
@@ -898,7 +1041,8 @@ static int RunDesktopFadeOverlay()
         if (GetTickCount64() - t0 > (ULONGLONG)kFadeSwitchWaitMs)
         {
             Log(L"fade: switch wait timeout (%dms), abort overlay", kFadeSwitchWaitMs);
-            DestroyWindow(hwnd);
+            if (useDcomp) comp.Destroy(); else DestroyWindow(hwnd);
+            if (dwmLib) FreeLibrary(dwmLib);
             return 0;
         }
         Sleep(12);
@@ -924,20 +1068,10 @@ static int RunDesktopFadeOverlay()
         Sleep(16);
     }
 
-    // 阶段 3：纯黑 alpha 255 → 0，smoothstep 曲线，900ms 左右。
-    // 旧版用 Sleep(1) 改透明度，更新频率约 280Hz，既可能高于显示器刷新率，又和 DWM 的
-    // 合成节拍错相：同一帧里有时改两次，下一帧却没有新值，看起来就会轻微跳顿。
-    // 现在每个新透明度只交给 DWM 呈现一次，用 DwmFlush 跟随后台合成器的下一次提交；
-    // 实际刷新率由系统决定（60/120/144/240Hz 都能对齐），不再靠猜 Sleep 时长。
-    typedef HRESULT (WINAPI *DwmFlushFn)();
-    typedef HRESULT (WINAPI *DwmIsCompositionEnabledFn)(BOOL*);
-    HMODULE dwmLib = LoadLibraryW(L"dwmapi.dll");
-    DwmFlushFn dwmFlush = dwmLib ? (DwmFlushFn)GetProcAddress(dwmLib, "DwmFlush") : nullptr;
-    DwmIsCompositionEnabledFn dwmIsEnabled = dwmLib ? (DwmIsCompositionEnabledFn)GetProcAddress(dwmLib, "DwmIsCompositionEnabled") : nullptr;
-    BOOL compositionOn = TRUE;
-    if (dwmIsEnabled && FAILED(dwmIsEnabled(&compositionOn))) compositionOn = TRUE;
+    // 阶段 3：纯黑 opacity 1 → 0，smoothstep 曲线，900ms。
+    // DirectComposition 自带的动画在这类低负载/远控显示上会把整张桌面的合成节拍降到约 180Hz；
+    // 改为由本进程在每次 DwmFlush 后提交下一帧透明度，让桌面保持原有输出节拍，不再另设帧率上限。
     bool framePaced = dwmFlush && compositionOn;
-    // 给 Explorer 的桌面首个合成帧留出提交时间；遮罩此刻仍是纯黑，所以多等一两帧不会露出白底。
     if (framePaced)
     {
         for (int settle = 0; settle < 2; ++settle)
@@ -945,15 +1079,25 @@ static int RunDesktopFadeOverlay()
             if (FAILED(dwmFlush())) { framePaced = false; break; }
         }
     }
-    timeBeginPeriod(1);
-    Log(L"fade: starting desktop reveal (%dms smoothstep, %s)", kFadeOverlayMs, framePaced ? L"DWM frame-paced" : L"1ms timer fallback");
     LARGE_INTEGER qpf, qStart, qNow;
     QueryPerformanceFrequency(&qpf);
     QueryPerformanceCounter(&qStart);
+
+    if (useDcomp)
+    {
+        Log(L"fade: starting desktop reveal (%dms smoothstep, DirectComposition frame-synchronized opacity)", kFadeOverlayMs);
+    }
+    else
+    {
+        Log(L"fade: starting desktop reveal (%dms smoothstep, %s)", kFadeOverlayMs, framePaced ? L"DWM frame-paced layered GDI" : L"1ms timer layered GDI fallback");
+    }
+
+    timeBeginPeriod(1);
     int lastAlpha = 255;
     int updates = 0;
     int flushFrames = 0;
     int instantFlushes = 0;
+    bool manualUpdateFailed = false;
     LARGE_INTEGER qPrevPresent = {};
     std::vector<double> presentGaps;
     for (;;)
@@ -968,7 +1112,20 @@ static int RunDesktopFadeOverlay()
         if (alpha > 255) alpha = 255;
         if (alpha != lastAlpha)
         {
-            SetLayeredWindowAttributes(hwnd, 0, (BYTE)alpha, LWA_ALPHA);
+            if (useDcomp)
+            {
+                HRESULT uhr = comp.effect->SetOpacity((float)alpha / 255.0f);
+                if (SUCCEEDED(uhr)) uhr = comp.device->Commit();
+                if (FAILED(uhr) && !manualUpdateFailed)
+                {
+                    manualUpdateFailed = true;
+                    Log(L"fade: DirectComposition opacity update failed hr=0x%08lx", (unsigned long)uhr);
+                }
+            }
+            else
+            {
+                SetLayeredWindowAttributes(hwnd, 0, (BYTE)alpha, LWA_ALPHA);
+            }
             lastAlpha = alpha;
             ++updates;
         }
@@ -989,7 +1146,7 @@ static int RunDesktopFadeOverlay()
             {
                 double gap = (double)(qPresent.QuadPart - qPrevPresent.QuadPart) * 1000.0 / (double)qpf.QuadPart;
                 if (gap < 0.25) ++instantFlushes;
-                if (selfTest) presentGaps.push_back(gap);
+                presentGaps.push_back(gap);
             }
             qPrevPresent = qPresent;
             // 远程/虚拟显示驱动不进行真正的垂直同步时可能立刻返回；退回高精度计时，避免空转。
@@ -1004,8 +1161,6 @@ static int RunDesktopFadeOverlay()
             Sleep(1);
         }
     }
-    timeEndPeriod(1);
-    if (dwmLib) FreeLibrary(dwmLib);
     if (selfTest && !presentGaps.empty())
     {
         std::vector<double> sorted = presentGaps;
@@ -1018,9 +1173,26 @@ static int RunDesktopFadeOverlay()
         Log(L"fade: presentation cadence samples=%zu avg=%.2fms p50=%.2fms p95=%.2fms p99=%.2fms max=%.2fms",
             sorted.size(), sum / sorted.size(), sorted[at50], sorted[at95], sorted[at99], sorted.back());
     }
-    Log(L"fade: desktop reveal done, elapsed=%llums (curve=%dms, updates=%d, dwmFrames=%d)", GetTickCount64() - t0, kFadeOverlayMs, updates, flushFrames);
-    ShowWindow(hwnd, SW_HIDE);
-    DestroyWindow(hwnd);
+    double maxGapMs = 0.0;
+    int longGaps = 0;
+    for (double gap : presentGaps)
+    {
+        if (gap > maxGapMs) maxGapMs = gap;
+        if (gap >= 12.0) ++longGaps;
+    }
+    Log(L"fade: desktop reveal done, elapsed=%llums (curve=%dms, renderer=%s, compositorDriven=0, updates=%d, dwmFrames=%d, cadence max=%.2fms longGaps=%d)",
+        GetTickCount64() - t0, kFadeOverlayMs, useDcomp ? L"DirectComposition frame-synchronized opacity" : L"layered GDI", updates, flushFrames, maxGapMs, longGaps);
+    timeEndPeriod(1);
+    if (useDcomp)
+    {
+        comp.Destroy();
+    }
+    else
+    {
+        ShowWindow(hwnd, SW_HIDE);
+        DestroyWindow(hwnd);
+    }
+    if (dwmLib) FreeLibrary(dwmLib);
     Sleep(150);   // 给异步日志线程留出落盘时间；窗口已销毁，用户看不到这段等待
     return 0;
 }
@@ -1860,13 +2032,18 @@ public:
                  const void* buffer, int width, int height) override
     {
         if (type != PET_VIEW) return;
+        if (!buffer || width <= 0 || height <= 0) return;
         ULONGLONG opT0 = GetTickCount64();
+        const size_t bytes = (size_t)width * height * 4;
+        // OnPaint 与 WM_PAINT 同在 UI 线程；写完暂存帧后仅在临界区交换，不通过双重拷贝延长锁占用。
+        if (g_frameBack.size() != bytes) g_frameBack.resize(bytes);
+        memcpy(g_frameBack.data(), buffer, bytes);
+        ULONGLONG opCopied = GetTickCount64();
         EnterCriticalSection(&g_frameCs);
         ULONGLONG opLocked = GetTickCount64();
         g_fw = width; g_fh = height;
-        g_frame.assign((const unsigned char*)buffer, (const unsigned char*)buffer + (size_t)width * height * 4);
+        g_frame.swap(g_frameBack);   // 发布完整帧；旧前缓冲回到暂存区，下一次 OnPaint 才覆写
         LeaveCriticalSection(&g_frameCs);
-        ULONGLONG opCopied = GetTickCount64();
         LONG c = InterlockedIncrement(&g_paintCount);
         if (c == 1 || (c % 200) == 0) Log(L"OnPaint #%ld size=%dx%d dirty=%d", c, width, height, (int)dirtyRects.size());
         // 不在宿主侧额外盖等待黑幕：CEF 产出第一帧（即使只是页面的早期绘制阶段）就直接显示。
@@ -1888,9 +2065,9 @@ public:
         if (g_hwnd && IsWindow(g_hwnd)) InvalidateRect(g_hwnd, nullptr, FALSE);
         ULONGLONG opDone = GetTickCount64();
         if (opDone - opT0 >= 100)
-            Log(L"OnPaint timing #%ld total=%llums wait=%llums copy=%llums invalidate=%llums",
-                c, (unsigned long long)(opDone - opT0), (unsigned long long)(opLocked - opT0),
-                (unsigned long long)(opCopied - opLocked), (unsigned long long)(opDone - opCopied));
+            Log(L"OnPaint timing #%ld total=%llums copy=%llums wait=%llums invalidate=%llums",
+                c, (unsigned long long)(opDone - opT0), (unsigned long long)(opCopied - opT0),
+                (unsigned long long)(opLocked - opCopied), (unsigned long long)(opDone - opLocked));
     }
     bool GetScreenInfo(CefRefPtr<CefBrowser> browser, CefScreenInfo& screen_info) override
     {
@@ -2007,8 +2184,6 @@ public:
             Log(L"[bridge->cp] %s", RedactSensitiveForLog(payload).c_str());
             if (payload.find(L"\"type\":\"splash-start\"") != std::wstring::npos)
             {
-                // 通常 VERDICT accept 时已降帧；这里再次设置，兼容warm认领/直接进入开屏的路径。
-                ApplySplashFrameBudget(browser, L"Splash_Start");
                 WriteSplashSync();   // v34：开屏已在宿主窗口内开始 → 写时间轴给 Shell 接续
             }
             if (payload.find(L"\"type\":\"event\"") != std::wstring::npos && payload.find(L"\"name\":\"Back_To_the_Menu\"") != std::wstring::npos)
@@ -2340,6 +2515,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     {
                         g_coverSwitchTick = now;
                         Log(L"cover: input desktop -> %s after %llums, release in 400ms", in.c_str(), now - g_coverStart);
+                        // 输入桌面已经离开 Winlogon，开屏已不可见，接下来的渐显由 Default 桌面的轻量叠层完成。
+                        // 仅停止不再可见的 CEF 绘制供 CPU 给渐显，不改帧输出路径，也不动进程/线程优先级。
+                        KillTimer(hwnd, 1005);
+                        if (g_browser.get() && g_browser->GetHost().get()) g_browser->GetHost()->WasHidden(true);
                     }
                     else if (now - g_coverSwitchTick >= 400)
                     {
@@ -2559,13 +2738,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (kind == L"wrong" || kind == L"accept")
                 {
                     const bool showBootSplash = (kind == L"accept") ? TakeFirstBootSplash() : true;
-                    if (kind == L"accept")
-                    {
-                        // 淡出和桌面切换从此刻就开始，不能等1s后 Splash_Start 才给渲染器减负。
-                        // 先降帧并抬高短时优先级，再通知页面，覆盖即将到来的整屏渐黑与系统切换。
-                        ApplySplashFrameBudget(g_browser, L"VERDICT accept");
-                        RaiseSplashPriority();
-                    }
                     if (g_browser.get() && g_browser->GetMainFrame().get())
                     {
                         std::wstring js = L"window.__phigrVerdict && window.__phigrVerdict('" + kind + L"', "
@@ -2707,6 +2879,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
                              WS_POPUP, 0, 0, g_w, g_h, nullptr, nullptr, hInst, nullptr);
     if (!g_hwnd) { Log(L"CreateWindowExW failed err=%lu", GetLastError()); return 3; }
     ImmAssociateContext(g_hwnd, nullptr);   // 主窗不关联 IME 上下文
+    // 三张同尺寸工作区改到 CefInitialize 之后、进入消息循环之前再分配并触碰页表。
+    // 这样 CEF 初始化/拉起子进程与工作区提交重叠，且仍早于第一张 OnPaint，展示期不会首次缺页。
+    // 不是额外帧缓存或预渲染，PNG/文字/CEF 合成和 GDI 贴屏方式均未改变。
+    const size_t frameWorkingBytes = (size_t)g_w * (size_t)g_h * 4;
     // 立刻置顶显示宿主窗口并抓键盘焦点，避免误打到 LogonUI 自带的密码框里。
     // CEF 一产出第一帧就直接贴上去，不等待头像/完整首帧，也不在宿主侧另加等待黑幕。
     // 但只有当输入桌面确实是 Winlogon（或测试模式）才显示：解锁后才被拉起的孤儿实例不能在用户桌面上弹出/抢焦点。
@@ -2753,6 +2929,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int)
         return 2;
     }
     Log(L"CefInitialize ok");
+    g_frame.assign(frameWorkingBytes, 0);
+    g_frameBack.assign(frameWorkingBytes, 0);
+    g_fxFrame.assign(frameWorkingBytes, 0);
     if (g_durMs > 0)
     {
         UINT t = (UINT)(g_durMs > 60000 ? 60000 : g_durMs);

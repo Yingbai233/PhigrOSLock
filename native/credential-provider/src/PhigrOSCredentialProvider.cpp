@@ -421,7 +421,10 @@ static void LaunchProbe()
 
     // v38：优先接管守卫在开机/上次解锁后已经预热好的隐藏宿主。它已加载 CEF、资源、头像并画好首帧，
     // 只需恢复渲染并确认账户头像，不再走 CreateProcess + 冷启动这条慢路径。
-    for (int i = 0; i < 40 && !InterlockedCompareExchange(&g_warmHostReady, 0, 0); ++i) Sleep(5);
+    // 只有启用了后台常驻才值得等预热进程完成握手。关闭常驻的冷启动没有进程会回 WARM_HELLO，
+    // 原来无条件等待 40×5ms 只是在真正 CreateProcess 前白拖慢首启。
+    if (cfg.backgroundResident)
+        for (int i = 0; i < 40 && !InterlockedCompareExchange(&g_warmHostReady, 0, 0); ++i) Sleep(5);
     if (InterlockedCompareExchange(&g_warmHostReady, 0, 0) && ProbeAlive())
     {
         std::wstring uname = effUser;

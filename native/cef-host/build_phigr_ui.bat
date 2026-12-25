@@ -16,7 +16,7 @@ cl /nologo /O2 /MD /EHsc /std:c++20 /W3 /DUNICODE /D_UNICODE /DNOMINMAX /DWIN32 
    /Fo"%SRC%\build\\" /Fe"%SRC%\build\phigr_ui.exe" ^
    "%SRC%\phigr_ui.cpp" ^
    /link /SUBSYSTEM:WINDOWS "%CEF_ROOT%\Release\libcef.lib" "%CEF_ROOT%\obj_wrapper\libcef_dll_wrapper.lib" ^
-   user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib shlwapi.lib advapi32.lib uuid.lib winmm.lib imm32.lib version.lib dbghelp.lib psapi.lib powrprof.lib ^
+   user32.lib gdi32.lib ole32.lib oleaut32.lib shell32.lib shlwapi.lib advapi32.lib uuid.lib winmm.lib imm32.lib version.lib dbghelp.lib psapi.lib powrprof.lib d3d11.lib d2d1.lib dcomp.lib dxgi.lib ^
    /MANIFEST:EMBED /MANIFESTINPUT:"%SRC%\phigr_ui.manifest" ^
    /NODEFAULTLIB:libcmt.lib
 if errorlevel 1 ( echo build failed & exit /b 1 )

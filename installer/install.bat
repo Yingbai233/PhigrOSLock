@@ -23,7 +23,7 @@ if not exist "%PAYLOAD%\cp_probe\PhigrOSCredentialProvider.dll" (
 echo ==========================================
 echo   PhigrOSLock 自定义登录界面 - 安装
 echo   原作者: SeaSinvo (https://github.com/SeaSinvo/PhigrOSLock)
-echo   本包为 Yingbai233 维护的 v38b 优化版，非上游官方发布。
+echo   本包为 Yingbai233 维护的 v38c 优化版，非上游官方发布。
 echo   安装位置: %BASE%
 echo ==========================================
 echo [1/7] 正在关闭旧版本程序...
