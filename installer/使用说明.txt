@@ -1,4 +1,4 @@
-PhigrOSLock 自定义登录界面 v38a 优化版（便携安装包）
+PhigrOSLock 自定义登录界面 v38b 优化版（便携安装包）
 原始项目：SeaSinvo/PhigrOSLock（https://github.com/SeaSinvo/PhigrOSLock）
 原作者：SeaSinvo
 本安装包由 Yingbai233 基于上游 v38 修改并维护，属于独立社区版本，不代表上游作者发布或认可。
@@ -50,6 +50,7 @@ PhigrOSLock 自定义登录界面 v38a 优化版（便携安装包）
   同步上游 v38 的微软账户登录兼容修复：Windows 11 的 Microsoft／Microsoft Entra 账户使用 CloudAP 身份打包，并在可映射时尝试本地 SAM 校验后回退 CloudAP；普通账户验证路径不变。
   密码正确后，密码页、详情背景与红色遮罩以 1 秒渐隐进入加载开屏；未同步上游第 3 条头像加载等待调整。
   首次开机成功登录会显示加载开屏；同一启动周期后续锁屏解锁不再重复显示。桌面渐隐、密码页与开屏均保留原视觉。
+  v38b 优化版进一步减轻冷启动首登时加载开屏的卡顿：即使 performance.backgroundResident=false，页面也会在首屏稳定后的空闲时一次性准备开屏字体、位图和变换层，不常驻、不循环，并在开始登录时自动取消；正式开屏期间宿主把渲染器帧预算从 auto（最高 240Hz）降到不超过 60Hz，去掉多余唤醒，同时以容错采样和防跳帧时钟保持动画节拍。该优化针对开机 CPU 紧张，不更改配置，也无法保证消除 Windows 启动阶段的所有系统级停顿。
   如出现异常，可查看 C:\ProgramData\PhigrOSCP\cefhost.log、guard.log 与 cp.log。
 
 install.bat 会做什么：

@@ -1951,7 +1951,19 @@ public:
             PipeSendUtf8("PHIGR " + u8 + "\n");
             Log(L"[bridge->cp] %s", RedactSensitiveForLog(payload).c_str());
             if (payload.find(L"\"type\":\"splash-start\"") != std::wstring::npos)
+            {
+                // 开屏只需60Hz；此前 auto 会把 windowless 帧源开到屏幕刷新率（例如240Hz）。
+                // 冷启动时每个多余 BeginFrame 都在和系统服务争用CPU，页面即使不写样式也要醒来跑rAF。
+                // 进入开屏后把渲染器的帧预算降到不超过60Hz；这是本宿主进程最后一次展示，不恢复。
+                int splashFps = g_fps > 0 ? (g_fps < 60 ? g_fps : 60) : 60;
+                if (browser.get() && browser->GetHost().get())
+                    browser->GetHost()->SetWindowlessFrameRate(splashFps);
+                static LONG splashBudgetLogged = 0;
+                if (InterlockedIncrement(&splashBudgetLogged) == 1)
+                    Log(L"splash: renderer frame budget %d Hz (display %d Hz, configured %d Hz) for cold-start headroom",
+                        splashFps, g_hostHz, g_fps);
                 WriteSplashSync();   // v34：开屏已在宿主窗口内开始 → 写时间轴给 Shell 接续
+            }
             if (payload.find(L"\"type\":\"event\"") != std::wstring::npos && payload.find(L"\"name\":\"Back_To_the_Menu\"") != std::wstring::npos)
                 ExitToNativeOnBackToMenu();   // 地图页点「返回」→ 黑幕已盖 → 退出宿主回原生登录界
             return false;

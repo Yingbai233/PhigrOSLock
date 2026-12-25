@@ -2664,30 +2664,33 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             }
         }
     }
-    var spStartPerf = 0, spLastTick = 0, spClockMs = 0, spStarted = false, spWarming = false, spWarmRaf = 0;
+    var spStartPerf = 0, spLastTick = 0, spLastPaint = 0, spClockMs = 0, spStarted = false, spWarming = false, spWarmRaf = 0;
+    var spPrepRaf = 0, spPrepActive = false;
     // CEF 以屏幕刷新率（这里为240Hz）驱动 rAF；软件绘制整屏的预算远小于手机 GPU。
     // 用固定60Hz采样输出，保留时间轴与缓动曲线，同时把宿主合成负担降到约四分之一。
     var SP_FRAME_MS = 1000 / 60;
     // 系统繁忙造成偶发长帧时，动画时钟最多推进50ms，恢复后从停顿处接着走，不整段跳帧。
     var SP_MAX_TICK_MS = 50;
-    var spNextRender = 0;
     function spTick(now){
         if (!spStarted) return;
         var dt = now - spLastTick;
         spLastTick = now;
         if (dt > 0) spClockMs += Math.min(dt, SP_MAX_TICK_MS);
-        if (spNextRender === 0 || now + 0.5 >= spNextRender) {
+        // 宿主在开屏期间把渲染帧预算降到60Hz，rAF 不再有240Hz的多余节拍。
+        // 按“距上次绘制多久”宽松采样：60Hz下抖动也能每帧命中，高刷下仍约60Hz，
+        // 不要求调用点恰好落在16.67ms的整数倍上。
+        if (spLastPaint === 0 || now - spLastPaint + 2.5 >= SP_FRAME_MS) {
             spRender(spClockMs / 1000);
-            spNextRender = now + SP_FRAME_MS;
+            spLastPaint = now;
         }
         requestAnimationFrame(spTick);
     }
     // 仅由隐藏预热调用：在不可见窗口里走一遍完整入场和一轮进度条摆动，不写 splash-start。
     function spWarmupRun(done){
         if (spWarming || spStarted) return false;
+        spPrepReset();
         spWarming = true;
         spRoot.classList.add('on');
-        spNextRender = 0;
         var warmStart = performance.now();
         var warmDuration = 1150;
         var warmNext = 0;
@@ -2702,7 +2705,6 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
                 spWarming = false;
                 spWarmRaf = 0;
                 spRoot.classList.remove('on');
-                spNextRender = 0;
                 if (done) done();
                 return;
             }
@@ -2712,14 +2714,65 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         spWarmRaf = requestAnimationFrame(warmTick);
         return true;
     }
+    // 隐藏预热只在 backgroundResident=true 时存在。该选项关闭的冷启动没有第二个宿主可预热：
+    // 在密码页空闲后，异步准备好字形和三张位图，再用几乎全透明的开屏层短暂画几个代表帧。
+    // 这里只支付一次栅格/图层准备，不持续跑动画，也不改变用户选择的低内存策略。
+    var SP_PREP_TIMES = [0, 0.22, 0.45, 0.70, 1.05];
+    function spPrepReset(){
+        if (spPrepRaf){ cancelAnimationFrame(spPrepRaf); spPrepRaf = 0; }
+        if (!spPrepActive) return;
+        spPrepActive = false;
+        if (!spWarming && !spStarted){
+            spRoot.classList.remove('on');
+            spRoot.style.opacity = '';
+            spRoot.style.pointerEvents = '';
+        }
+    }
+    function spPrepare(){
+        if (spPrepActive || spWarming || spStarted || accepting || window.RPCN_SUSPEND_BG) return false;
+        var rt = window.RPCN_RUNTIME || {};
+        if (rt.warmMode) return false;  // 隐藏预热会完整预演，不重复
+        spPrepActive = true;
+        var jobs = [], imgs = [spSideL, spSideR], logoImg = spLogo ? spLogo.querySelector('img') : null;
+        if (logoImg) imgs.push(logoImg);
+        if (document.fonts && document.fonts.load){
+            try { jobs.push(document.fonts.load('27px "SaturnHybridRegular"', 'Powered by PhigrOS')); } catch(e){}
+        }
+        for (var i = 0; i < imgs.length; i++){
+            if (imgs[i] && imgs[i].decode){
+                jobs.push(imgs[i].decode().catch(function(){}));
+            }
+        }
+        function run(){
+            if (!spPrepActive) return;
+            var idx = 0;
+            function prepFrame(){
+                if (!spPrepActive || spStarted || spWarming || accepting || window.RPCN_SUSPEND_BG){
+                    spPrepReset();
+                    return;
+                }
+                if (idx === 0){
+                    spRoot.style.opacity = '0.001';
+                    spRoot.style.pointerEvents = 'none';
+                    spRoot.classList.add('on');
+                }
+                spRender(SP_PREP_TIMES[idx++]);
+                if (idx >= SP_PREP_TIMES.length){ spPrepReset(); return; }
+                spPrepRaf = requestAnimationFrame(prepFrame);
+            }
+            spPrepRaf = requestAnimationFrame(prepFrame);
+        }
+        Promise.all(jobs).then(run, run);
+        return true;
+    }
     function spWarmupCancel(){
+        spPrepReset();
         if (!spWarming) return;
         spWarming = false;
         if (spWarmRaf) { cancelAnimationFrame(spWarmRaf); spWarmRaf = 0; }
         spRoot.classList.remove('on');
-        spNextRender = 0;
     }
-    window.RPCN_SplashWarmup = { warm: spWarmupRun, cancel: spWarmupCancel };
+    window.RPCN_SplashWarmup = { prepare: spPrepare, warm: spWarmupRun, cancel: spWarmupCancel };
     function startSplash(){
         if (spStarted) return;
         spWarmupCancel();
@@ -2731,7 +2784,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         spFit();
         window.addEventListener('resize', spFit);
         spRoot.classList.add('on');
-        spNextRender = 0;
+        spLastPaint = 0;
         // 开屏已完全盖住锁屏页；移除下面的 WebGL/视差/黑幕合成层，后续只绘制开屏本身。
         stage.style.display = 'none';
         blackout.style.display = 'none';
@@ -2983,6 +3036,14 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         }
         // 首屏画出来之后再拉 BGM（不阻塞加载）
         setTimeout(loadBgm, 1200);
+        // backgroundResident=false 的冷启动没有隐藏宿主可做预热。等首屏稳定后借浏览器空闲
+        // 做一次短促的开屏准备，让首登时的字形、位图和变换层不必全在可见首帧里临时建立。
+        setTimeout(function(){
+            if (!window.RPCN_SplashWarmup || (window.RPCN_RUNTIME && window.RPCN_RUNTIME.warmMode)) return;
+            var runPrep = function(){ window.RPCN_SplashWarmup && window.RPCN_SplashWarmup.prepare(); };
+            if (window.requestIdleCallback) window.requestIdleCallback(runPrep, { timeout: 1800 });
+            else runPrep();
+        }, 1500);
         function unlock(){
             start();
             if (ctx && ctx.state === 'suspended'){ try { ctx.resume(); } catch(e){} }
