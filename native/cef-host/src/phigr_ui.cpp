@@ -39,6 +39,10 @@ static std::wstring g_udf;
 static const int kMaxFps = 500;     // 与页面 config.json 的允许上限保持一致（CEF 160 已取消旧的 60fps 限制）
 static int g_hostHz = 60;           // 当前显示模式支持的最高刷新率（Win32 枚举显示模式；自动帧率用）
 static int g_fps = 60;              // 实际 OSR 帧率上限：fps="auto" → g_hostHz，数字 → 显式值，限制 1~kMaxFps
+// 首次开机的加载开屏只做缓慢的位移/淡入淡出。48Hz 在240Hz面板上恰好每5个屏幕节拍一帧，
+// 比60Hz少两成完整的软件光栅、IPC拷贝和GDI贴屏；留在开机最繁忙阶段的余量比多追12帧重要。
+static const int kSplashMaxFps = 48;
+static LONG g_splashBudgetLog = 0;
 static std::wstring g_cfgQuery;     // "phigr_cfg=...&phigr_hz=<detected>"，追加到 g_url 交给页面
 static PhigrConfig g_hostIni;       // config.ini（宿主模式主配置）
 static bool g_useIni = false;
@@ -413,6 +417,51 @@ static void LogSlow(const wchar_t* what, ULONGLONG t0, ULONGLONG thrMs)
 {
     ULONGLONG d = GetTickCount64() - t0;
     if (d > thrMs) Log(L"%s slow %llums", what, d);
+}
+
+// 密码正确到开场帧之间还有淡出/系统切换，不能等到收到 Splash_Start 才降帧；
+// 从 VERDICT accept 起就让渲染器按开屏预算出帧，Splash_Start 再调用一次是幂等的。
+static void ApplySplashFrameBudget(CefRefPtr<CefBrowser> browser, const wchar_t* cause)
+{
+    if (!browser.get() || !browser->GetHost().get()) return;
+    // 只设置一次；重复调用SetWindowlessFrameRate可能让帧源重新起拍，正好在开屏首帧造成停顿。
+    if (InterlockedCompareExchange(&g_splashBudgetLog, 1, 0) != 0) return;
+    int fps = g_fps > 0 ? g_fps : 60;
+    if (fps > kSplashMaxFps) fps = kSplashMaxFps;
+    browser->GetHost()->SetWindowlessFrameRate(fps);
+    Log(L"splash: renderer frame budget %d Hz from %s (display %d Hz, configured %d Hz)",
+        fps, cause, g_hostHz, g_fps);
+}
+
+// 真实首次登录时 LogonUI/Shell/桌面组件会在同一小段时间集中抢占普通优先级进程。
+// 仅在宿主最后一次展示期间临时抬高本进程及已创建的浏览器子进程，不改成实时优先级，也不恢复。
+static void RaiseSplashPriority()
+{
+    static bool raised = false;
+    if (raised) return;
+    raised = true;
+    DWORD me = GetCurrentProcessId();
+    BOOL selfOk = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    // CEF的帧定时器、系统切换和本进程最后的退出计时都在这几秒内；1ms精度避免15.6ms默认节拍引入额外抖动。
+    timeBeginPeriod(1);
+    int children = 0, raisedChildren = 0;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE)
+    {
+        PROCESSENTRY32W pe = {}; pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) do
+        {
+            if (pe.th32ParentProcessID != me) continue;
+            ++children;
+            HANDLE hp = OpenProcess(PROCESS_SET_INFORMATION, FALSE, pe.th32ProcessID);
+            if (!hp) continue;
+            if (SetPriorityClass(hp, HIGH_PRIORITY_CLASS)) ++raisedChildren;
+            CloseHandle(hp);
+        } while (Process32NextW(snap, &pe));
+        CloseHandle(snap);
+    }
+    Log(L"splash: temporary HIGH priority self=%d children=%d/%d err=%lu",
+        (int)selfOk, raisedChildren, children, selfOk ? 0UL : GetLastError());
 }
 
 static void QuitApp(const wchar_t* why)
@@ -1813,9 +1862,11 @@ public:
         if (type != PET_VIEW) return;
         ULONGLONG opT0 = GetTickCount64();
         EnterCriticalSection(&g_frameCs);
+        ULONGLONG opLocked = GetTickCount64();
         g_fw = width; g_fh = height;
         g_frame.assign((const unsigned char*)buffer, (const unsigned char*)buffer + (size_t)width * height * 4);
         LeaveCriticalSection(&g_frameCs);
+        ULONGLONG opCopied = GetTickCount64();
         LONG c = InterlockedIncrement(&g_paintCount);
         if (c == 1 || (c % 200) == 0) Log(L"OnPaint #%ld size=%dx%d dirty=%d", c, width, height, (int)dirtyRects.size());
         // 不在宿主侧额外盖等待黑幕：CEF 产出第一帧（即使只是页面的早期绘制阶段）就直接显示。
@@ -1835,7 +1886,11 @@ public:
             if (g_hwnd && IsWindow(g_hwnd)) PostMessage(g_hwnd, WM_APP + 12, 0, 0);
         }
         if (g_hwnd && IsWindow(g_hwnd)) InvalidateRect(g_hwnd, nullptr, FALSE);
-        LogSlow(L"OnPaint", opT0, 300);
+        ULONGLONG opDone = GetTickCount64();
+        if (opDone - opT0 >= 100)
+            Log(L"OnPaint timing #%ld total=%llums wait=%llums copy=%llums invalidate=%llums",
+                c, (unsigned long long)(opDone - opT0), (unsigned long long)(opLocked - opT0),
+                (unsigned long long)(opCopied - opLocked), (unsigned long long)(opDone - opCopied));
     }
     bool GetScreenInfo(CefRefPtr<CefBrowser> browser, CefScreenInfo& screen_info) override
     {
@@ -1952,16 +2007,8 @@ public:
             Log(L"[bridge->cp] %s", RedactSensitiveForLog(payload).c_str());
             if (payload.find(L"\"type\":\"splash-start\"") != std::wstring::npos)
             {
-                // 开屏只需60Hz；此前 auto 会把 windowless 帧源开到屏幕刷新率（例如240Hz）。
-                // 冷启动时每个多余 BeginFrame 都在和系统服务争用CPU，页面即使不写样式也要醒来跑rAF。
-                // 进入开屏后把渲染器的帧预算降到不超过60Hz；这是本宿主进程最后一次展示，不恢复。
-                int splashFps = g_fps > 0 ? (g_fps < 60 ? g_fps : 60) : 60;
-                if (browser.get() && browser->GetHost().get())
-                    browser->GetHost()->SetWindowlessFrameRate(splashFps);
-                static LONG splashBudgetLogged = 0;
-                if (InterlockedIncrement(&splashBudgetLogged) == 1)
-                    Log(L"splash: renderer frame budget %d Hz (display %d Hz, configured %d Hz) for cold-start headroom",
-                        splashFps, g_hostHz, g_fps);
+                // 通常 VERDICT accept 时已降帧；这里再次设置，兼容warm认领/直接进入开屏的路径。
+                ApplySplashFrameBudget(browser, L"Splash_Start");
                 WriteSplashSync();   // v34：开屏已在宿主窗口内开始 → 写时间轴给 Shell 接续
             }
             if (payload.find(L"\"type\":\"event\"") != std::wstring::npos && payload.find(L"\"name\":\"Back_To_the_Menu\"") != std::wstring::npos)
@@ -2187,9 +2234,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ULONGLONG pt0 = GetTickCount64();
         PAINTSTRUCT ps;
         HDC hdc = BeginPaint(hwnd, &ps);
+        ULONGLONG ptBegan = GetTickCount64(), ptLocked = ptBegan, ptFx = ptBegan, ptDrawn = ptBegan;
+        bool hadFrame = false;
         EnterCriticalSection(&g_frameCs);
+        ptLocked = GetTickCount64();
         if (g_fw > 0 && g_fh > 0 && !g_frame.empty())
         {
+            hadFrame = true;
             BITMAPINFO bi = {};
             bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
             bi.bmiHeader.biWidth = g_fw;
@@ -2208,6 +2259,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 ApplyHostFrameFx(g_frame.data(), g_fxFrame.data(), g_fw, g_fh, redQ, revealAlpha);
                 drawSrc = g_fxFrame.data();
             }
+            ptFx = GetTickCount64();
             if (g_wrongFxActive)
             {
                 double zoom = WrongFxZoomAt(fxNow);
@@ -2226,6 +2278,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (!drewZoomed)
                 SetDIBitsToDevice(hdc, 0, 0, (DWORD)g_fw, (DWORD)g_fh, 0, 0, 0, (UINT)g_fh, drawSrc, &bi, DIB_RGB_COLORS);
+            ptDrawn = GetTickCount64();
         }
         else
         {
@@ -2235,7 +2288,14 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         LeaveCriticalSection(&g_frameCs);
         EndPaint(hwnd, &ps);
-        LogSlow(L"WM_PAINT", pt0, 300);
+        ULONGLONG ptDone = GetTickCount64();
+        // 分离等待帧锁、宿主叠色、GDI贴屏和EndPaint的耗时。只在异常长帧记录，正常路径几乎零开销。
+        if (ptDone - pt0 >= 100)
+            Log(L"WM_PAINT timing total=%llums begin=%llums lockwait=%llums fx=%llums draw=%llums end=%llums frame=%d size=%dx%d",
+                (unsigned long long)(ptDone - pt0), (unsigned long long)(ptBegan - pt0),
+                (unsigned long long)(ptLocked - ptBegan), (unsigned long long)(ptFx - ptLocked),
+                (unsigned long long)(ptDrawn - ptFx), (unsigned long long)(ptDone - ptDrawn),
+                (int)hadFrame, g_fw, g_fh);
         return 0;
     }
     case WM_COMMAND:
@@ -2499,6 +2559,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 if (kind == L"wrong" || kind == L"accept")
                 {
                     const bool showBootSplash = (kind == L"accept") ? TakeFirstBootSplash() : true;
+                    if (kind == L"accept")
+                    {
+                        // 淡出和桌面切换从此刻就开始，不能等1s后 Splash_Start 才给渲染器减负。
+                        // 先降帧并抬高短时优先级，再通知页面，覆盖即将到来的整屏渐黑与系统切换。
+                        ApplySplashFrameBudget(g_browser, L"VERDICT accept");
+                        RaiseSplashPriority();
+                    }
                     if (g_browser.get() && g_browser->GetMainFrame().get())
                     {
                         std::wstring js = L"window.__phigrVerdict && window.__phigrVerdict('" + kind + L"', "

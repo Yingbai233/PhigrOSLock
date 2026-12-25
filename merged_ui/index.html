@@ -2664,24 +2664,27 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
             }
         }
     }
-    var spStartPerf = 0, spLastTick = 0, spLastPaint = 0, spClockMs = 0, spStarted = false, spWarming = false, spWarmRaf = 0;
+    var spStartPerf = 0, spLastTick = 0, spNextPaint = 0, spClockMs = 0, spStarted = false, spWarming = false, spWarmRaf = 0;
     var spPrepRaf = 0, spPrepActive = false;
-    // CEF 以屏幕刷新率（这里为240Hz）驱动 rAF；软件绘制整屏的预算远小于手机 GPU。
-    // 用固定60Hz采样输出，保留时间轴与缓动曲线，同时把宿主合成负担降到约四分之一。
-    var SP_FRAME_MS = 1000 / 60;
-    // 系统繁忙造成偶发长帧时，动画时钟最多推进50ms，恢复后从停顿处接着走，不整段跳帧。
-    var SP_MAX_TICK_MS = 50;
+    // 冷启动开屏由宿主提前降到不超过48Hz（240Hz面板正好每5个节拍一帧），少两成软件合成。
+    // 页面仍用截止时刻调度：若环境只能给60Hz，就在60Hz的rAF里均匀输出48帧，不改变动画速度。
+    var SP_FRAME_MS = 1000 / 48;
+    // 繁忙造成长帧时，动画时钟最多前进40ms（不到48Hz下的两帧）；恢复后接着走，不一次跳过整段。
+    var SP_MAX_TICK_MS = 40;
     function spTick(now){
         if (!spStarted) return;
         var dt = now - spLastTick;
         spLastTick = now;
         if (dt > 0) spClockMs += Math.min(dt, SP_MAX_TICK_MS);
-        // 宿主在开屏期间把渲染帧预算降到60Hz，rAF 不再有240Hz的多余节拍。
-        // 按“距上次绘制多久”宽松采样：60Hz下抖动也能每帧命中，高刷下仍约60Hz，
-        // 不要求调用点恰好落在16.67ms的整数倍上。
-        if (spLastPaint === 0 || now - spLastPaint + 2.5 >= SP_FRAME_MS) {
+        // 累积的是截止时刻（不是“上次绘制+间隔”）：持续偏低时能自动追回，不会永久变成30Hz。
+        // 2.5ms小额容差吸收rAF时间戳抖动；落后超过一帧才重置，避免卡顿后补画一串旧帧。
+        if (spNextPaint === 0 || now + 2.5 >= spNextPaint) {
             spRender(spClockMs / 1000);
-            spLastPaint = now;
+            if (spNextPaint === 0) spNextPaint = now + SP_FRAME_MS;
+            else {
+                spNextPaint += SP_FRAME_MS;
+                if (spNextPaint <= now) spNextPaint = now + SP_FRAME_MS;
+            }
         }
         requestAnimationFrame(spTick);
     }
@@ -2784,7 +2787,7 @@ if (/[?&]bake=world/.test(location.search)) window.__worldCanvas = worldCanvas;
         spFit();
         window.addEventListener('resize', spFit);
         spRoot.classList.add('on');
-        spLastPaint = 0;
+        spNextPaint = 0;
         // 开屏已完全盖住锁屏页；移除下面的 WebGL/视差/黑幕合成层，后续只绘制开屏本身。
         stage.style.display = 'none';
         blackout.style.display = 'none';
